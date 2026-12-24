@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::app::{App, MENU, Screen, pretty};
+use crate::app::{App, Screen, pretty};
 use crate::{emu, font};
 
 /// The LCD in "dots" (the GBC's own 160x144), each `K` texture pixels wide.
@@ -21,7 +21,7 @@ pub struct Lcd {
     pub rgba: Vec<u8>,
     /// The picture's dots across and down the whole LCD.
     pub dots: [f32; 2],
-    drawn: Option<(Screen, usize, u64, usize, bool)>,
+    drawn: Option<(Screen, usize, u64, usize, Option<String>)>,
 }
 
 impl Default for Lcd {
@@ -33,11 +33,11 @@ impl Default for Lcd {
 impl Lcd {
     /// Repaints if anything changed; true when `rgba` is new.
     pub fn compose(&mut self, app: &App) -> bool {
-        let notice = app.notice.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < 3.0);
+        let line = app.line();
         let frame = emu::FRAME.lock().unwrap_or_else(|e| e.into_inner());
         let seq = if app.screen == Screen::Library { 0 } else { frame.seq };
-        let state = (app.screen, app.cursor, seq, app.roms.len(), notice.is_some());
-        if self.drawn == Some(state) {
+        let state = (app.screen, app.cursor, seq, app.roms.len(), line.map(str::to_owned));
+        if self.drawn.as_ref() == Some(&state) {
             return false;
         }
         self.drawn = Some(state);
@@ -69,17 +69,40 @@ impl Lcd {
                 if app.screen == Screen::Menu {
                     self.dim();
                     self.centred(12, &clip(&app.title, 26), TEXT);
-                    for (i, item) in MENU.iter().enumerate() {
-                        self.centred(34 + i as i32 * 16, item, if i == app.cursor { HOT } else { TEXT });
+                    let menu = app.menu();
+                    let high = if menu.len() > 6 { 14 } else { 16 };
+                    for (i, item) in menu.iter().enumerate() {
+                        self.centred(34 + i as i32 * high, item.name(), if i == app.cursor { HOT } else { TEXT });
                     }
                 }
             }
+            Screen::Ask => self.ask(app),
         }
-        if let Some((msg, _)) = notice {
+        if let Some(line) = line {
             self.fill(0, DOTS_H - 13, DOTS_W, 13, [0, 0, 0]);
-            self.centred(DOTS_H - 10, &clip(msg, 26), HOT);
+            self.centred(DOTS_H - 10, &clip(line, 26), HOT);
         }
         true
+    }
+
+    /// Whether two cartridges that don't match are to be linked.
+    fn ask(&mut self, app: &App) {
+        self.centred(6, "LINK CABLE", HOT);
+        self.fill(20, 16, 120, 1, TEXT);
+        self.centred(23, "The cartridges don't match", TEXT);
+        for (i, (who, game)) in ["You: ", "Them: "].iter().zip(&app.both).enumerate() {
+            self.text(6, 38 + i as i32 * 10, &clip(&format!("{who}{game}"), 25), HOT);
+        }
+        for (i, t) in ["Linking them can freeze", "the game or damage your", "save. It is copied first,", "but it's your own risk."].iter().enumerate() {
+            self.text(6, 63 + i as i32 * 10, t, TEXT);
+        }
+        for (i, t) in ["No", "Link them anyway"].iter().enumerate() {
+            let (y, on) = (109 + i as i32 * 12, i == app.cursor);
+            if on {
+                self.fill(24, y - 2, DOTS_W - 48, 11, [52, 70, 56]);
+            }
+            self.centred(y, t, if on { HOT } else { TEXT });
+        }
     }
 
     /// The game picture, fitted to the LCD keeping its shape, nearest neighbour.

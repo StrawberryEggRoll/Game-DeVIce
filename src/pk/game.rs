@@ -7,6 +7,8 @@ use super::rom::{FIRST_MAIL, Kind, NUM_HMS, NUM_TMS, Pocket, Rom, decode};
 const TIMER_RUNS: u16 = 0xce91;
 const LINK_MODE: u16 = 0xcec1;
 const OPTIONS: u16 = 0xcff1;
+/// Where the words are that a beaten player hears.
+const LOSS_TEXT: u16 = 0xd049;
 const DEX_CACHE: u16 = 0xd170;
 const BATTLE_MODE: u16 = 0xd233;
 const MAP_STATUS: u16 = 0xd431;
@@ -54,6 +56,8 @@ pub const STACK: u8 = 99;
 pub const TEAM: usize = 6;
 const DAY: i64 = 24 * 60 * 60;
 pub const WEEK: i64 = 7 * DAY;
+/// `LINK_MODE` at the desk where two players battle.
+const LINK_BATTLE: u8 = 3;
 
 /// Work RAM (bank n at n * 0x1000) and cartridge RAM (bank n at n * 0x2000), 32 KB each.
 #[derive(Clone, PartialEq, Eq)]
@@ -80,6 +84,15 @@ fn bag(p: Pocket) -> (u16, usize) {
         Pocket::Balls => (0xd90b, 25),
         Pocket::Berries => (0xd93f, 31),
         Pocket::Items => (0xd827, 75),
+    }
+}
+
+/// In a battle against another player: no words for the one who loses. The game forgets that there are none, and then shows what it
+/// finds in the place of some trainer's from before.
+pub fn no_last_words(work: &mut [u8]) {
+    let at = |a: u16| usize::from(a) - 0xc000;
+    if work[at(LINK_MODE)] == LINK_BATTLE && work[at(BATTLE_MODE)] != 0 {
+        work[at(LOSS_TEXT)..][..2].fill(0);
     }
 }
 

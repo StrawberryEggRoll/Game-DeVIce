@@ -3,7 +3,8 @@
 //! the player played, and the changes of this session can be taken back.
 
 use std::ffi::c_char;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::app;
@@ -55,7 +56,7 @@ impl Keeper {
     /// Runs `f` with the cartridge in the machine, where the player left it.
     fn with<R>(&mut self, machine: &mut Machine, f: impl FnOnce(&mut Self, &mut Machine) -> Result<R, String>) -> Result<R, String> {
         if machine.is_loaded() {
-            return Err("Put the Game Boy away first.".into());
+            return Err(if machine.is_linked() { "Pull the link cable first." } else { "Put the Game Boy away first." }.into());
         }
         self.rom().ok_or(NO_CARTRIDGE)?;
         let name = self.cartridge.as_ref().map(|c| c.0.clone()).unwrap_or_default();
@@ -91,16 +92,15 @@ impl Keeper {
         if m.memory().as_ref() != Some(before) {
             return Err(MOVED.into());
         }
-        if self.ours.as_ref() != Some(before) {
-            self.copy().map_err(|e| format!("No copy of the save could be made, so nothing is changed: {e}"))?;
+        if self.ours.as_ref() != Some(before)
+            && let Some((name, _)) = &self.cartridge
+        {
+            copy(&self.data, name, EDIT).map_err(|e| format!("No copy of the save could be made, so nothing is changed: {e}"))?;
         }
         if !m.change(before, after) {
             return Err(MOVED.into());
         }
-        if m.has_run() {
-            m.save_state()?;
-        }
-        m.flush();
+        m.store()?;
         self.ours = Some(after.clone());
         Ok(())
     }
@@ -120,33 +120,36 @@ impl Keeper {
         }
         done
     }
+}
 
-    /// Copies the save and the state to backups/.
-    fn copy(&self) -> std::io::Result<()> {
-        let Some((name, _)) = &self.cartridge else { return Ok(()) };
-        let dir = self.data.join("backups");
-        std::fs::create_dir_all(&dir)?;
-        let when = now().stamp;
-        let stem = app::pretty(name);
-        for (folder, end) in [("saves", "sav"), ("states", "state")] {
-            let from = self.data.join(folder).join(format!("{name}.{end}"));
-            if from.is_file() {
-                std::fs::copy(from, dir.join(format!("{stem} {when}.{end}")))?;
-            }
+/// What a copy was made before; it stands in the file's name.
+pub const EDIT: &str = "";
+pub const LOAD: &str = "before Load state ";
+pub const RESUME: &str = "where it was ";
+pub const CABLE: &str = "before the link cable ";
+
+/// Copies a cartridge's save and state to backups/. Of each kind the newest ones stay.
+pub fn copy(data: &Path, name: &str, why: &str) -> io::Result<()> {
+    let dir = data.join("backups");
+    std::fs::create_dir_all(&dir)?;
+    let (start, when) = (format!("{} {why}", app::pretty(name)), now().stamp);
+    for (folder, end) in [("saves", "sav"), ("states", "state")] {
+        let from = data.join(folder).join(format!("{name}.{end}"));
+        if from.is_file() {
+            std::fs::copy(from, dir.join(format!("{start}{when}.{end}")))?;
         }
-        for end in ["sav", "state"] {
-            let mut old: Vec<_> = std::fs::read_dir(&dir)?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|e| e == end) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&stem)))
-                .collect();
-            old.sort();
-            for p in old.iter().rev().skip(COPIES) {
-                let _ = std::fs::remove_file(p);
-            }
+        // Between the start and the end of its name is only the date.
+        let ours = |p: &PathBuf| {
+            let name = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&start)?.strip_suffix(end)?.strip_suffix('.'));
+            name.is_some_and(|date| date.len() == when.len() && date.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        let mut old: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(ours).collect();
+        old.sort();
+        for p in old.iter().rev().skip(COPIES) {
+            let _ = std::fs::remove_file(p);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// The local date.
@@ -201,6 +204,31 @@ mod tests {
     use super::*;
     use crate::pc::{Ask, Pc};
     use pengvin_mod::phone::*;
+
+    #[test]
+    fn of_every_kind_of_copy_the_newest_stay() {
+        let data = crate::emu::tests::folder("copies");
+        let backups = data.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(data.join("saves/Gold.gbc.sav"), "now").unwrap();
+        let others = ["Gold as it came.sav", "Gold Digger 2026-01-01 10.00.00.sav", "Gold before Load state 2026-01-01 10.00.00.sav", "Gold 2026-01-01 10.00.00.state"];
+        for name in others {
+            std::fs::write(backups.join(name), name).unwrap();
+        }
+        for day in 1..=12 {
+            std::fs::write(backups.join(format!("Gold 2026-02-{day:02} 10.00.00.sav")), "").unwrap();
+        }
+        copy(&data, "Gold.gbc", EDIT).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.retain(|n| !others.contains(&n.as_str()));
+        left.sort();
+        assert_eq!((left.len(), left[0].as_str()), (COPIES, "Gold 2026-02-04 10.00.00.sav"));
+        assert_eq!(std::fs::read(backups.join(&left[COPIES - 1])).unwrap(), b"now");
+        assert!(others.iter().all(|n| backups.join(n).is_file()));
+        copy(&data, "Gold.gbc", LOAD).unwrap();
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), COPIES + others.len() + 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     /// The presses of DG_PRESSES on the save editor for the game in DG_DATA, for real: read, stored, undone.
     #[test]

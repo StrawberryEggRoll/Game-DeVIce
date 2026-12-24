@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::Host;
 use pengvin_mod::input::{self as inp, Pad};
-use pengvin_mod::phone::{PRESS_ACCEPT, PRESS_BACK, PRESS_DOWN, PRESS_LEFT, PRESS_RIGHT, PRESS_UP};
+use pengvin_mod::phone::{PRESS_ACCEPT, PRESS_BACK, PRESS_DOWN, PRESS_FIRST, PRESS_LEFT, PRESS_RIGHT, PRESS_UP};
 
 use crate::body;
 use crate::emu::{self, System};
@@ -51,6 +51,17 @@ pub fn read(host: &Host) -> Raw {
     // SAFETY: the host's own table, called with its context.
     let mouse = unsafe { (more.mouse_buttons)(more.ctx) };
     Raw { pad: input.pad_state(0).unwrap_or_default(), mouse, vk: std::array::from_fn(|i| input.is_key_down(VKS[i])) }
+}
+
+/// What the code of a room can be made of (`cable/` makes them): nothing that looks like something else.
+pub const LETTERS: &[u8; 31] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+
+/// Which of the `LETTERS` are down, a bit for each.
+pub fn letters(host: &Host) -> u32 {
+    let input = host.input();
+    // A digit is also on the number pad.
+    let down = |c: u8| input.is_key_down(c) || c.is_ascii_digit() && input.is_key_down(c - b'0' + 0x60);
+    LETTERS.iter().enumerate().filter(|(_, c)| down(**c)).fold(0, |all, (i, _)| all | 1 << i)
 }
 
 /// Where the mouse pointer is, as parts of the window's width and height. The overlay is as large as the window.
@@ -126,21 +137,28 @@ impl Raw {
 
     /// The presses on a page of the cash machine, as the phone's apps get theirs.
     pub fn page(&self) -> u32 {
+        self.presses([self.vk[K_X], self.vk[K_BACK] || self.vk[K_Z], false])
+    }
+
+    /// The presses while the player enters a code: the letters' keys are letters then. The first of the two other buttons takes one
+    /// back.
+    pub fn writing(&self) -> u32 {
+        self.presses([false, false, self.b(inp::PAD_X) || self.vk[K_BACK]])
+    }
+
+    /// What also is accept, back and the first of the two other buttons.
+    fn presses(&self, [accept, back, first]: [bool; 3]) -> u32 {
         let bits = self.bits(None);
-        let mut out = 0;
-        for (on, press) in [
+        let all = [
             (bits & emu::UP != 0, PRESS_UP),
             (bits & emu::DOWN != 0, PRESS_DOWN),
             (bits & emu::LEFT != 0, PRESS_LEFT),
             (bits & emu::RIGHT != 0, PRESS_RIGHT),
-            (self.b(inp::PAD_A) || self.vk[K_ENTER] || self.vk[K_X], PRESS_ACCEPT),
-            (self.b(inp::PAD_B) || self.vk[K_ESC] || self.vk[K_BACK] || self.vk[K_Z], PRESS_BACK),
-        ] {
-            if on {
-                out |= press;
-            }
-        }
-        out
+            (self.b(inp::PAD_A) || self.vk[K_ENTER] || accept, PRESS_ACCEPT),
+            (self.b(inp::PAD_B) || self.vk[K_ESC] || back, PRESS_BACK),
+            (first, PRESS_FIRST),
+        ];
+        all.iter().filter(|(on, _)| *on).fold(0, |all, (_, press)| all | press)
     }
 
     /// The press that opens the Pokémon Center on the bank's page, where the title has no use for it.
@@ -213,6 +231,10 @@ pub mod tests {
     use crate::app::{App, Screen};
 
     pub const ESC: usize = K_ESC;
+    pub const ENTER: usize = K_ENTER;
+    pub const DELETE: usize = K_BACK;
+    pub const X: usize = K_X;
+    pub const Z: usize = K_Z;
 
     /// With one key down.
     pub fn key(k: usize) -> Raw {
@@ -231,6 +253,24 @@ pub mod tests {
         let shoulders = inp::PAD_LEFT_SHOULDER | inp::PAD_RIGHT_SHOULDER;
         assert!(pad(0.0, 0.0, shoulders).away(1) && !pad(0.0, 0.0, shoulders).away(0));
         assert!(!pad(1.0, 1.0, shoulders).away(2));
+    }
+
+    #[test]
+    fn letters_are_letters_while_the_player_writes() {
+        for (k, page, writing) in [
+            (ENTER, PRESS_ACCEPT, PRESS_ACCEPT),
+            (ESC, PRESS_BACK, PRESS_BACK),
+            (DELETE, PRESS_BACK, PRESS_FIRST),
+            (X, PRESS_ACCEPT, 0),
+            (Z, PRESS_BACK, 0),
+            (K_UP, PRESS_UP, PRESS_UP),
+        ] {
+            assert_eq!((key(k).page(), key(k).writing()), (page, writing), "{k}");
+        }
+        for (b, page, writing) in [(inp::PAD_A, PRESS_ACCEPT, PRESS_ACCEPT), (inp::PAD_B, PRESS_BACK, PRESS_BACK), (inp::PAD_X, 0, PRESS_FIRST)] {
+            assert_eq!((pad(0.0, 0.0, b).page(), pad(0.0, 0.0, b).writing()), (page, writing));
+        }
+        assert!(LETTERS.windows(2).all(|w| w[0] < w[1]) && !LETTERS.iter().any(|c| b"01IOL".contains(c)));
     }
 
     #[test]

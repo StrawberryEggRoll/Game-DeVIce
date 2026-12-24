@@ -1,6 +1,5 @@
 //! A console's page in the settings: the mod's settings once more, for that console's cartridges only, and the button that sets
-//! their clocks. PengVIn shows the settings of a mod as one list without pages, so a button there opens this one, which is drawn
-//! over the pause menu in its look. Also the card that says what "Set RTC" in the list itself has done.
+//! their clocks. Also the card that says what "Set RTC" in the list itself has done.
 
 use std::time::Instant;
 
@@ -8,30 +7,17 @@ use pengvin_mod::input::{MOUSE_LEFT, MOUSE_RIGHT};
 use pengvin_mod::overlay::Overlay;
 use pengvin_mod::phone::{PRESS_ACCEPT, PRESS_BACK, PRESS_DOWN, PRESS_FIRST, PRESS_LEFT, PRESS_RIGHT, PRESS_UP};
 
+use crate::card::{BACK, By, DARK, DIM, Feel, GREEN, GREY, HEAD, LIST, Mouse, ON, PITCH, Pen, RED, ROW, SIDE, TEXT, WHITE};
 use crate::clock::Found;
 use crate::consoles::{COUNT, Console, Kind, SETTINGS, Values};
 use crate::keeper;
-use crate::keys::{Again, Raw};
+use crate::keys::Raw;
 
 pub const SET_RTC: &str = "Set RTC";
 
 /// The first row sets the clocks, the others are the settings.
 const ROWS: usize = COUNT + 1;
-const ARROWS: u32 = PRESS_UP | PRESS_DOWN | PRESS_LEFT | PRESS_RIGHT;
-
-// The card, on a screen 1080 high: how wide it is, how high its head, its rows and its foot, and where its two columns are (from,
-// to).
-const WIDE: f32 = 1240.0;
-const HEAD: f32 = 118.0;
-const ROW: f32 = 66.0;
-const FOOT: f32 = 72.0;
-const HIGH: f32 = HEAD + ROWS as f32 * ROW + FOOT;
-const LIST: [f32; 2] = [32.0, 752.0];
-const SIDE: [f32; 2] = [800.0, 1208.0];
-/// The lines of text on the right.
-const TEXT: f32 = 28.0;
-const PITCH: f32 = 34.0;
-/// How many cartridges are named there.
+/// How many cartridges are named on the right.
 const MOST: usize = 3;
 /// The card about "Set RTC" in the list: how far from the screen's right edge and top it starts (under PengVIn's own words about
 /// the button), how wide it is, how many cartridges it names and how many seconds it stays.
@@ -39,19 +25,9 @@ const TOLD: [f32; 2] = [740.0, 460.0];
 const TOLD_WIDE: f32 = 680.0;
 const TOLD_MOST: usize = 4;
 const TOLD_FOR: f32 = 7.0;
-/// In a row, from its right end: the two arrows of a choice, and a slider's bar (from, to) and number.
-const BACK: f32 = 76.0;
-const ON: f32 = 40.0;
+/// In a row, from its right end: a slider's bar (from, to) and number.
 const BAR: [f32; 2] = [298.0, 118.0];
 const NUMBER: f32 = 63.0;
-
-const CARD: [f32; 4] = [0.075, 0.06, 0.065, 0.98];
-const WHITE: [f32; 4] = [0.98, 0.98, 0.98, 1.0];
-const GREY: [f32; 4] = [0.7, 0.69, 0.7, 1.0];
-const DIM: [f32; 4] = [0.45, 0.44, 0.45, 1.0];
-const DARK: [f32; 4] = [0.1, 0.07, 0.08, 1.0];
-const RED: [f32; 4] = [0.9, 0.2, 0.2, 1.0];
-const GREEN: [f32; 4] = [0.45, 0.85, 0.5, 1.0];
 
 /// What the clocks of a console's cartridges are wanted for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,17 +35,6 @@ pub enum Ask {
     Look(Console),
     Set(Console),
 }
-
-/// What the player uses.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum By {
-    Pad,
-    Keys,
-    Mouse,
-}
-
-/// How far the mouse has to be moved until the pointer shows.
-const MOVED: u32 = 12;
 
 pub struct Page {
     open: Option<Console>,
@@ -79,16 +44,7 @@ pub struct Page {
     /// The cartridges with a clock; None until they were looked at, and whether that was asked for.
     clocks: Option<Vec<Found>>,
     asked: bool,
-    /// The presses that are held.
-    down: u32,
-    again: Again,
-    by: By,
-    /// How far the mouse was moved while the pointer didn't show, and whether PengVIn shows it now.
-    moved: u32,
-    shown: bool,
-    /// Where the pointer was when it counted last, and the mouse buttons that are held.
-    pointer: Option<(f32, f32)>,
-    buttons: u32,
+    feel: Feel,
     /// The slider that the mouse holds.
     drags: Option<usize>,
     /// The screen it was drawn on last.
@@ -105,13 +61,7 @@ impl Default for Page {
             paused: false,
             clocks: None,
             asked: false,
-            down: 0,
-            again: Again::default(),
-            by: By::Pad,
-            moved: 0,
-            shown: false,
-            pointer: None,
-            buttons: 0,
+            feel: Feel::default(),
             drags: None,
             screen: (1920.0, 1080.0),
             told: None,
@@ -119,16 +69,9 @@ impl Default for Page {
     }
 }
 
-/// How large the card is drawn on this screen, and where its corner is.
-fn place((wide, high): (f32, f32)) -> (f32, f32, f32) {
-    let s = (high / 1080.0).min(wide / (WIDE + 40.0));
-    (s, ((wide - WIDE * s) / 2.0).round(), ((high - HIGH * s) / 2.0).round())
-}
-
 impl Page {
     pub fn open(&mut self, console: Console, paused: bool) {
-        // What is held now has opened it.
-        *self = Self { open: Some(console), paused, down: u32::MAX, buttons: u32::MAX, by: self.by, shown: self.shown, screen: self.screen, ..Self::default() };
+        *self = Self { open: Some(console), paused, feel: self.feel.anew(), screen: self.screen, ..Self::default() };
     }
 
     pub fn close(&mut self) {
@@ -150,20 +93,13 @@ impl Page {
         self.told = Some((clocks, Instant::now(), paused));
     }
 
-    /// Notes what the player uses, also before the page opens: its hints name those buttons.
+    /// Notes what the player uses before the page opens.
     pub fn used(&mut self, raw: &Raw) {
-        self.by = match () {
-            () if raw.types() => By::Keys,
-            () if raw.pad.buttons != 0 || raw.page() != 0 => By::Pad,
-            () if raw.mouse != 0 => By::Mouse,
-            () => return,
-        };
+        self.feel.used(raw);
     }
 
-    /// Whether the mouse pointer has to show now, when that is something new. Until it does PengVIn holds it for the game.
     pub fn pointer(&mut self) -> Option<bool> {
-        let want = self.is_open() && self.by == By::Mouse;
-        (std::mem::replace(&mut self.shown, want) != want).then_some(want)
+        self.feel.pointer(self.is_open())
     }
 
     /// What was found in the console's cartridges.
@@ -185,14 +121,7 @@ impl Page {
             return Some(Ask::Look(console));
         }
         let keys = raw.map_or(0, |r| r.page() | if r.restore() { PRESS_FIRST } else { 0 });
-        let fresh = keys & !self.down;
-        let again = u32::from(self.again.press((keys & self.down & ARROWS) as u16, Instant::now()));
-        self.down = keys;
-        if let Some(raw) = raw.filter(|_| fresh != 0) {
-            self.used(raw);
-            self.moved = 0;
-        }
-        for press in (0..32).map(|i| 1 << i).filter(|p| (fresh | again) & p != 0) {
+        for press in self.feel.presses(keys, raw) {
             if let Some(ask) = self.press(press, console, values) {
                 return Some(ask);
             }
@@ -238,27 +167,10 @@ impl Page {
 
     /// The mouse: a row lights up under the pointer, a click chooses, a slider follows while it is held, the right button closes.
     fn point(&mut self, buttons: u32, pointer: Option<(f32, f32)>, moved: u32, console: Console, values: &mut Values) -> Option<Ask> {
-        let click = buttons & !std::mem::replace(&mut self.buttons, buttons);
-        let holds = buttons & MOUSE_LEFT != 0;
-        if !holds {
+        if buttons & MOUSE_LEFT == 0 {
             self.drags = None;
         }
-        if self.by != By::Mouse {
-            // The first click too only lets the pointer out: nobody saw where it was.
-            self.moved = self.moved.saturating_add(moved);
-            if self.moved >= MOVED || click != 0 {
-                (self.by, self.pointer) = (By::Mouse, None);
-            }
-            return None;
-        }
-        let (px, py) = pointer.map(|(x, y)| (x * self.screen.0, y * self.screen.1))?;
-        let from = *self.pointer.get_or_insert((px, py));
-        if click == 0 && !holds && (px - from.0).abs() + (py - from.1).abs() < 1.0 {
-            return None;
-        }
-        self.pointer = Some((px, py));
-        let (s, x, y) = place(self.screen);
-        let (px, py) = ((px - x) / s, (py - y) / s);
+        let Mouse { at: (px, py), click, .. } = self.feel.mouse(buttons, pointer, moved, self.screen)?;
         let slide = |i: usize, values: &mut Values| {
             if let Kind::Slider { from, to, .. } = SETTINGS[i].kind {
                 let part = f64::from((px - (LIST[1] - BAR[0])) / (BAR[0] - BAR[1])).clamp(0.0, 1.0);
@@ -328,22 +240,10 @@ impl Page {
             }
             return;
         };
-        let (s, x, y) = place(self.screen);
-        let pen = Pen::new(o, s, x, y, 1.0);
-        o.rect(0.0, 0.0, o.width, o.height, [0.0, 0.0, 0.0, 0.62], 0.0);
-        pen.card(WIDE, HIGH);
-        pen.text(LIST[0] + 16.0, 32.0, console.name(), 48.0, WHITE, 0);
-        pen.text(SIDE[1], 46.0, "Only for these cartridges", 28.0, GREY, 2);
-
+        let pen = Pen::page(o, console.name(), "Only for these cartridges");
         for row in 0..ROWS {
             let (top, on) = (HEAD + row as f32 * ROW, row == self.row);
-            if on {
-                let middle = (LIST[0] + LIST[1]) / 2.0;
-                pen.rect(LIST[0], top, middle - LIST[0], ROW, WHITE);
-                pen.fade(middle, top, LIST[1] - middle, ROW, WHITE, [0.98, 0.98, 0.98, 0.5]);
-            } else {
-                pen.fade(LIST[0], top + ROW - 1.5, LIST[1] - LIST[0], 1.5, [1.0, 1.0, 1.0, 0.2], [1.0, 1.0, 1.0, 0.0]);
-            }
+            pen.bar(top, on);
             let Some(i) = row.checked_sub(1) else {
                 let able = self.able(console);
                 let colour = |c| if on { DARK } else if able { c } else { DIM };
@@ -375,22 +275,13 @@ impl Page {
             }
         }
         self.side(&pen, console, values, real);
-        pen.text(SIDE[1], HIGH - FOOT + 24.0, &self.hints(console, values), 25.0, GREY, 2);
+        pen.hints(&self.hints(console, values));
     }
 
     /// What there is to say about the row, on the right.
     fn side(&self, pen: &Pen, console: Console, values: &Values, real: i64) {
-        let label = self.row.checked_sub(1).map_or(SET_RTC, |i| SETTINGS[i].label);
-        pen.text(SIDE[0], HEAD + 6.0, label, 32.0, WHITE, 0);
-        pen.fade(SIDE[0], HEAD + 50.0, SIDE[1] - SIDE[0], 2.0, RED, [0.9, 0.2, 0.2, 0.0]);
-        let mut at = HEAD + 68.0;
-        let mut say = |text: &str, colour| {
-            for l in pen.wrap(text, TEXT, SIDE[1] - SIDE[0]) {
-                pen.text(SIDE[0], at, &l, TEXT, colour, 0);
-                at += PITCH;
-            }
-            at += 14.0;
-        };
+        let mut at = pen.heading(self.row.checked_sub(1).map_or(SET_RTC, |i| SETTINGS[i].label));
+        let mut say = |text: &str, colour| at = pen.say(SIDE, at, text, colour);
         if let Some(i) = self.row.checked_sub(1) {
             say(SETTINGS[i].about, GREY);
             match values.own(console, i) {
@@ -428,7 +319,7 @@ impl Page {
     }
 
     fn hints(&self, console: Console, values: &Values) -> String {
-        let [accept, restore, back] = match self.by {
+        let [accept, restore, back] = match self.feel.by {
             By::Pad => ["A", "X", "B"],
             By::Keys => ["Enter", "F", "Esc"],
             By::Mouse => ["Click", "F", "Right click"],
@@ -453,59 +344,7 @@ fn sentence(s: &str) -> String {
 /// A cartridge's two lines (`Pen::clocks`).
 const CLOCK: f32 = 2.0 * PITCH + 10.0;
 
-/// Draws on a card; places and sizes are those on a screen 1080 high.
-struct Pen<'a> {
-    o: &'a Overlay,
-    s: f32,
-    x: f32,
-    y: f32,
-    /// How much of it shows.
-    a: f32,
-    /// A line of text at the overlay's scale 1.
-    line: f32,
-}
-
-impl<'a> Pen<'a> {
-    fn new(o: &'a Overlay, s: f32, x: f32, y: f32, a: f32) -> Self {
-        Self { o, s, x, y, a, line: o.measure("Ag", 1.0).1.max(1.0) }
-    }
-
-    fn colour(&self, [r, g, b, a]: [f32; 4]) -> [f32; 4] {
-        [r, g, b, a * self.a]
-    }
-
-    /// The card itself.
-    fn card(&self, wide: f32, high: f32) {
-        self.o.rect(self.x, self.y, wide * self.s, high * self.s, self.colour(CARD), 12.0 * self.s);
-        self.rect(0.0, 0.0, wide, 6.0, RED);
-    }
-
-    fn rect(&self, x: f32, y: f32, w: f32, h: f32, colour: [f32; 4]) {
-        self.o.rect(self.x + x * self.s, self.y + y * self.s, w * self.s, h * self.s, self.colour(colour), 0.0);
-    }
-
-    /// From one colour on the left to another on the right.
-    fn fade(&self, x: f32, y: f32, w: f32, h: f32, from: [f32; 4], to: [f32; 4]) {
-        let [from, to] = [from, to].map(|c| self.colour(c));
-        self.o.rect_gradient(self.x + x * self.s, self.y + y * self.s, w * self.s, h * self.s, &[from, to, to, from]);
-    }
-
-    fn scale(&self, size: f32) -> f32 {
-        size * self.s / self.line
-    }
-
-    /// Text whose lines are `size` high; `x` is its left end, middle or right end (`align` 0, 1, 2).
-    fn text(&self, x: f32, y: f32, text: &str, size: f32, colour: [f32; 4], align: i32) {
-        self.o.text(self.x + x * self.s, self.y + y * self.s, text, self.scale(size), self.colour(colour), align);
-    }
-
-    /// Text in the middle of a row that starts at `top`.
-    fn row(&self, x: f32, top: f32, text: &str, colour: [f32; 4], align: i32) {
-        const SIZE: f32 = 31.0;
-        // Letters stand on the line, so there is more of it below them than above.
-        self.text(x, top + (ROW - SIZE) / 2.0 + 3.0, text, SIZE, colour, align);
-    }
-
+impl Pen<'_> {
     /// Cartridges and the time in their games, the first `most` of them.
     fn clocks(&self, x: f32, mut y: f32, wide: f32, clocks: &[Found], most: usize, real: i64) {
         for found in clocks.iter().take(most) {
@@ -522,40 +361,12 @@ impl<'a> Pen<'a> {
             self.text(x, y, &format!("and {} more", clocks.len() - most), TEXT, GREY, 0);
         }
     }
-
-    fn wide(&self, text: &str, size: f32) -> f32 {
-        self.o.measure(text, self.scale(size)).0 / self.s
-    }
-
-    /// The text in lines that are no wider than `wide`.
-    fn wrap(&self, text: &str, size: f32, wide: f32) -> Vec<String> {
-        let mut lines = vec![String::new()];
-        for word in text.split_whitespace() {
-            let last = lines.last_mut().expect("there is one");
-            let longer = if last.is_empty() { word.to_owned() } else { format!("{last} {word}") };
-            if last.is_empty() || self.wide(&longer, size) <= wide {
-                *last = longer;
-            } else {
-                lines.push(word.to_owned());
-            }
-        }
-        lines
-    }
-
-    /// The text, shortened to fit.
-    fn cut(&self, text: &str, size: f32, wide: f32) -> String {
-        if self.wide(text, size) <= wide {
-            return text.to_owned();
-        }
-        let mut short = text.to_owned();
-        while short.pop().is_some() && self.wide(&format!("{short}..."), size) > wide {}
-        format!("{}...", short.trim_end())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card::{HIGH, WIDE, place};
     use crate::consoles::{BRIGHT, FILTER, SHELL, VOLUME};
     use crate::keys::tests::{ESC, key, pad};
     use pengvin_mod::input::{PAD_A, PAD_B, PAD_DPAD_DOWN, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, PAD_DPAD_UP, PAD_X};
@@ -755,7 +566,7 @@ mod tests {
         values.set(Console::Gb, SHELL, Some(2.0));
         page.row = SHELL + 1;
         assert_eq!(hints(&page, &values), "X: main setting again        B: back");
-        page.by = By::Mouse;
+        page.feel.by = By::Mouse;
         assert_eq!(hints(&page, &values), "F: main setting again        Right click: back");
         // A console without clocks, on the row that would set them, and one whose cartridges have none.
         page.row = 0;

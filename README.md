@@ -8,6 +8,7 @@ A native [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fti
 - **Both hands hold it**, and the fingers go to the buttons as you press them. Both characters, on foot, in cars and on motorbikes.
 - **It has your cartridge's buttons**: X and Y for Super Nintendo, the six of the Genesis pad, and L and R for Super Nintendo and Game Boy Advance. L and R are on the back, left and right of the cartridge, like on an Analogue Pocket. With a Game Boy, Game Boy Color or NES cartridge it's a plain Game Boy Color.
 - **Six systems**: Game Boy, Game Boy Color, Game Boy Advance, NES, Super Nintendo and Genesis. You bring your own cartridge files; none are included.
+- **Link cable**: [trade and battle](#link-cable) with a friend over the internet, each of you in your own game.
 - **Zoom**: click the left stick for the next step, or use the right stick to zoom smoothly. The Game Boy stays square to the view and in the middle.
 - **A screen you can read anywhere**: how brightly it shines follows the light around you, day and night.
 - **20 shell colours and 10 display filters**, picked in the pause menu. No restart needed.
@@ -16,6 +17,38 @@ A native [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fti
 - **Save states, Quick Resume and fast forward.**
 - **In the pause menu too** (with VISE installed), without your character.
 - **Optional extras for Pokémon Polished Crystal**: a save editor on the phone, and a Pokémon Center on every ATM. Off at first. More games may be added by request.
+
+## Link cable
+
+![Two characters battle each other in Pokémon with a link cable between their Game Boys](docs/link-battle.gif)
+
+*Staged for the camera with a test build, in the real game. In the mod each of you plays in your own game, and the cable goes over the internet.*
+
+Trade and battle with a friend who has the mod too:
+
+1. One of you opens Pause → PengVIn → Mods → Game DeVIce → **Link cable** and chooses **Open a room**. That gives you a code.
+2. The other one chooses **Enter a code** there.
+3. Both take out the Game Boy, start the game and go to its link desk. In Pokémon that's upstairs in a Pokémon Center.
+4. When you're done, leave the room in the cartridge's game and choose **Pull the link cable** in the handheld menu.
+
+| The room and its code | Trading | In a battle |
+|---|---|---|
+| ![The Link cable page with a room code](docs/link-room.jpg) | ![The trade screen on the Game Boy](docs/link-trade.jpg) | ![A battle on the Game Boy](docs/link-fight.jpg) |
+
+**Which cartridges:** Game Boy and Game Boy Color.
+
+- You both need **the same game in the same version**. Tested with Pokémon Polished Crystal 3.2.3: trades and whole battles.
+- The **official English** Red, Blue, Yellow, Gold, Silver and Crystal can also be linked with each other, with the games' own rules: between the first and the second generation you trade in the Time Capsule. They should work just the same, but I haven't been able to try them.
+- **Anything else** can freeze the games or damage a save, so it asks both of you first.
+
+**Good to know**
+
+- Your save is copied before the cable goes in, to `mods/.pengvin/data/game-device/backups/`.
+- Finish the trade or battle before you stop. If someone leaves in the middle, the other game can go on waiting: choose **Restart game** in the handheld menu.
+- Put your Game Boy away and the other player's game waits for you. If the connection drops, it tries to get it back for three minutes.
+- **Hide my IP address** is on at first: everything goes over a relay on the internet, so the other player can't see your address. Off, the cable goes straight to them if it can, which is a little faster.
+- What goes over the cable is encrypted. The relays are the free public ones of [iroh](https://www.iroh.computer/), and they do see your address. There's no account.
+- The cable is a small program that comes with the mod (`cable`, in its folder). It only runs while you have a room.
 
 ## Learn how I did this
 
@@ -67,9 +100,9 @@ Get `game-device-<version>.zip` from [Releases](../../releases).
 
 ## Requirements
 
-- PengVIn **unstable 66d550a** or newer, the first one where mods can add phone apps (mod ABI 1.7). PengVIn's stable 0.3.1 (2aba0df) is one day older than that and refuses to load it. Tested on unstable 1d6b2fc.
+- PengVIn **unstable 66d550a** or newer, the first one where mods can add phone apps (mod ABI 1.7). PengVIn's stable 0.3.1 (2aba0df) is one day older than that and refuses to load it. Tested on unstable ea32483.
 - Game version 1.0.2.1
-- Linux x86_64
+- Linux x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and everything after)
 - Optional: **VISE** (0.9.1 or newer, from PengVIn's mod browser) for the Game Boy Color row in the pause menu.
 
 ## Install
@@ -92,7 +125,7 @@ Or let the PengVIn Launcher do steps 2 and 3: **Mods** → **Browse** → **Sour
 | Start, Select | Menu, View | Enter, Backspace |
 | Next zoom step | click the left stick | G |
 | Zoom smoothly | right stick up / down | Page Up / Page Down |
-| Handheld menu: save states, cartridges, restart | click the right stick | M or Esc |
+| Handheld menu: save states, cartridges, restart, link cable | click the right stick | M or Esc |
 | Fast forward | R2 | Tab |
 
 The other buttons go with the cartridge. On a controller, those of the Super Nintendo sit where they were on its own pad:
@@ -121,6 +154,7 @@ Pause → PengVIn → Mods → Game DeVIce:
 | Zoom when it opens | a fixed step, or the last one you used |
 | Put away with | **L2 + R2**, or another pair of buttons |
 | Pokemon extras | [Bill's PC and the Pokémon Centers](#extras-for-pokémon-polished-crystal), default **Off** |
+| Link cable | [trade and battle](#link-cable) with a friend over the internet |
 | Set RTC | sets the clocks in all your cartridges |
 | Game Boy, Game Boy Color, Game Boy Advance, NES, Super Nintendo, Genesis | opens a page with the same settings once more, only for that console's cartridges, and with **Set RTC** for them |
 
@@ -200,14 +234,16 @@ Delete the `game-device` folder. Your saves stay in `~/.local/share/PengVIn/mods
 ```sh
 cargo build --release   # target/release/libgame_device.so
 cargo test --release
+cd cable && cargo build --release --target x86_64-unknown-linux-musl   # the link cable's program, .../release/cable
 ```
 
-Needs a C compiler. What the parts do, and how to change the model and the screen: [SWAP-THE-PHONE.md](SWAP-THE-PHONE.md). Put `libgame_device.so` next to `mod.toml` in a folder named `game-device`. `crates/pengvin-mod` is a copy of PengVIn's mod library (ABI 1.7), `upstream` has Digamma's emulator setup and the cores. The tests that need a Polished Crystal cartridge take its path from `DG_PK_ROM` and are skipped without it.
+Needs a C compiler, and for the link cable's program Rust's target `x86_64-unknown-linux-musl`. What the parts do, and how to change the model and the screen: [SWAP-THE-PHONE.md](SWAP-THE-PHONE.md). Put `libgame_device.so` and `cable` next to `mod.toml` in a folder named `game-device`. `crates/pengvin-mod` is a copy of PengVIn's mod library (ABI 1.7), `upstream` has Digamma's emulator setup and the cores. The tests that need a Polished Crystal cartridge take its path from `DG_PK_ROM` and are skipped without it.
 
 ## Credits and license
 
 - [Digamma](https://github.com/Bentley734/Digamma-PC) by Bentley734 (GPL-3.0): the original mod, its idea and its emulator setup. Cores: binjgb, mGBA, FCEUmm, LakeSnes and ClownMDEmu.
 - The model: ["Game Boy Color"](https://sketchfab.com/3d-models/game-boy-color-03c6fe28d45244d2acd55486e3cfee19) by [Wikiti](https://sketchfab.com/wikiti), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Rebuilt with fewer polygons, given the other systems' buttons and repainted for the other shell colours.
+- The way over the internet: [iroh](https://github.com/n0-computer/iroh) by n0 (MIT or Apache 2.0), and its public relays. What else is in the link cable's program: `LICENSES-cable.txt`.
 - How the characters' skeletons are laid out: KLVS (Villain Wear) and Z-ROX (Modmee).
 - [Polished Crystal](https://github.com/Rangi42/polishedcrystal) by Rangi and contributors, and the symbol file that tells where its data is.
 - Game Boy, Nintendo and Pokémon belong to their owners. Not affiliated with them, the game's makers or PengVIn. No cartridges, BIOS files or game files are included.

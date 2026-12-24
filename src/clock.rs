@@ -18,6 +18,7 @@ const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const NOT_STARTED: &str = "start your game first";
 const NOT_SAVED: &str = "save in your game first";
 const NOT_SET: &str = "the clock wasn't set";
+const IS_LINKED: &str = "pull the link cable first";
 
 /// Pokémon Ruby, Sapphire and Emerald, by the start of their code in the cartridge's header.
 const ADVANCE_CODE: usize = 0xac;
@@ -174,6 +175,9 @@ fn look(keeper: &mut Keeper, machine: &mut Machine, data: &Path, name: &str, set
     let kept = [("saves", "sav"), ("saves", "clock"), ("states", "state")];
     if !kept.iter().any(|(folder, end)| data.join(folder).join(format!("{name}.{end}")).is_file()) {
         return sure.then(|| Err(NOT_STARTED.to_owned()));
+    }
+    if machine.is_linked() {
+        return sure.then(|| Err(IS_LINKED.to_owned()));
     }
     if let Err(why) = machine.load(name, true) {
         return sure.then_some(Err(why));
@@ -363,7 +367,7 @@ mod tests {
             let mut to = was.clone();
             to.wram[START..START + 4].copy_from_slice(&start);
             assert!(m.change(&was, &to));
-            m.save_state().unwrap();
+            m.store().unwrap();
             m.unload();
         }
         // Emerald: its player set the clock at home to 17 minutes and 3 hours behind the cartridge's.

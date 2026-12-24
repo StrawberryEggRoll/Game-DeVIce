@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0 (2026-12-24)
+
+- **Link cable.** Trade and battle with a friend over the internet, each of you in your own game: Pause → PengVIn → Mods → Game DeVIce → **Link cable**. One of you opens a room, the other one enters its code. Then both go to the link desk in the cartridge's game, as with two real Game Boys.
+  - For Game Boy and Game Boy Color cartridges. You both need the same game in the same version; the official English Red, Blue, Yellow, Gold, Silver and Crystal can also be linked with each other.
+  - Tested with Pokémon Polished Crystal 3.2.3: trades and whole battles.
+- **The Game Boy comes back by itself** when the car game takes it out of your hands because the other main character wants to get past you.
+- **Fixed: on older Linux systems the mod didn't load at all**, for example on Ubuntu 24.04, Linux Mint 22 and Debian 13. Now it needs glibc 2.35 or newer instead of 2.43.
+- **Fixed: a drink in the other hand** was right in front of the Game Boy. Now you don't see it until you put the Game Boy away.
+- **Fixed: "ERROR 011 SRAM/WRAM mismatch"** in Polished Crystal, after a crash with the Game Boy out or after loading an older save state. Nothing that was saved was lost, but the game didn't start until **Restart game**. Now the save and its state are always written together.
+- **Fixed: the phone stayed up** when you put the Game Boy away right after taking it out.
+
 ## 0.5.1 (2026-12-24)
 
 - **Pokemon extras** are one switch in the mod's settings now, **off** at first:

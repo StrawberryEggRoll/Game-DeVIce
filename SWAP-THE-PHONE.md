@@ -243,7 +243,7 @@ Build and install it like this mod (see the [README](README.md)), but in a folde
 - **The hands** hold something the size of a Game Boy Color. For a very different size, change the poses in `src/holds.rs`. Or delete the line with `self.grip` in the function `phone` in `src/lib.rs`: then the character holds it in one hand, like the phone.
 - **The pause menu** (with VISE) takes your shape and colours, but still shows the Game Boy's own screen. Without the line `vise::attach` in `src/lib.rs` the row is gone.
 - **Another phone of the same kind close by** changes too, for as long as yours is out.
-- **The emulators and the Pokémon parts** are still in your copy. Take them out once yours works.
+- **The emulators, the link cable and the Pokémon parts** are still in your copy. Take them out once yours works. Only the link cable needs `network = true` in `mod.toml`.
 
 ### Which file does what
 

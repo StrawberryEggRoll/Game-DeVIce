@@ -14,6 +14,9 @@
 //! The settings are in PengVIn's list of mods. Each console has a page of its own there (`page`), whose settings count only for
 //! its cartridges (`consoles`). The clocks in cartridges go on in real time, and "Set RTC" sets them (`clock`).
 //!
+//! Over the internet a Game Boy can be linked with another player's: `cable` puts the link cable in when both are there, `link` is what
+//! goes on between the two ports, and on `rooms`, its page in the settings, the two players find each other.
+//!
 //! For Pokémon Polished Crystal (`pk`) there are two extras: Bill's PC, a save editor on the phone (`bill`,
 //! `pc`), and the Pokémon Center at every ATM (`atm`, `atms`, `center`). Both change the game through `keeper`,
 //! and neither is there until "Pokemon extras" is switched on in the settings.
@@ -26,9 +29,13 @@ mod app;
 mod art;
 mod atm;
 mod atms;
+#[cfg(test)]
+mod bench;
 mod bill;
 mod body;
 mod brought;
+mod cable;
+mod card;
 mod center;
 mod clock;
 mod consoles;
@@ -44,18 +51,24 @@ mod hand;
 mod icon;
 mod keeper;
 mod keys;
+mod link;
 mod model;
 mod moved;
 mod page;
 mod pc;
 mod phoneswap;
 mod pk;
+mod port;
+mod rooms;
 mod screen;
 mod skin;
 mod vise;
 mod zoom;
 
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -77,10 +90,17 @@ const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
 const GET_ENTITY_MODEL: u64 = 0x6DEF_2C9A_2589_560C;
 /// ENTITY::_GET_ENTITY_ATTACHED_TO_PED_RIGHT_HAND and _LEFT_HAND (where the phone is on a motorbike).
 const IN_HAND: [u64; 2] = [0x562E_4C2A_72A2_0A2F, 0xECDA_45FE_2912_BC38];
+const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
+const IS_ENTITY_VISIBLE: u64 = 0x805B_FB35_0036_9134;
+const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
 const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
 const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
 const PHONE_MODEL_FOR_PED: u64 = 0xC9C4_698B_3094_82AE; // MOBILE::_GET_MOBILE_PHONE_MODEL_FOR_PED
 const PED_HAS_USE_SCENARIO_TASK: u64 = 0x3786_3328_D6A1_C331;
+const GET_IS_TASK_ACTIVE: u64 = 0x3855_BEAA_4F89_FCCE;
+const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+/// The task of a character on foot whom the player moves. It isn't there while the title moves it (build 1.0.2.1).
+const ON_FOOT: u64 = 14;
 const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
 /// The title's pause byte (build 1.0.2.1): 0 running, else pause menu / phone / loading.
 const GAME_PAUSED: usize = 0x0744_6278;
@@ -90,6 +110,8 @@ const SWAP_TICKS: u32 = 900;
 const CUT: Duration = Duration::from_millis(600);
 /// How long the buttons that put the handheld away are held.
 const CLOSE_HOLD: Duration = Duration::from_millis(200);
+/// How often the character's health is looked at.
+const HEALTH: Duration = Duration::from_millis(1500);
 /// How long its screen is dark before the phone gets its own back.
 const DARK: Duration = Duration::from_millis(70);
 
@@ -114,6 +136,8 @@ struct Shared {
     /// cartridges.
     page: Mutex<page::Page>,
     moved: AtomicU32,
+    /// The link cable's page there.
+    rooms: Mutex<rooms::Page>,
     set_clocks: AtomicBool,
     /// How close the view is (f32 bits).
     zoom: AtomicU32,
@@ -142,7 +166,8 @@ const OPEN_MENU: usize = 1;
 /// Where the last zoom is kept between sessions, and the consoles' own settings.
 const ZOOM_FILE: &str = "zoom";
 const CONSOLES_FILE: &str = "consoles";
-/// "Set RTC" in the main settings.
+/// The link cable and "Set RTC" in the main settings.
+const CABLE_ABOUT: &str = "Trade and battle with another player over the internet: a link cable between your Game Boy and theirs. One of you opens a room here, the other one enters its code.";
 const SET_RTC_ABOUT: &str = "Sets the clocks in all your cartridges to the real weekday and time, for games like Pokemon Crystal that have day and night. They keep running, also while the game is off.";
 /// The switch for what only one cartridge has.
 const EXTRAS: &str = "Pokemon extras";
@@ -174,6 +199,15 @@ impl Shared {
         self.page.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn rooms(&self) -> MutexGuard<'_, rooms::Page> {
+        self.rooms.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Is one of the mod's own pages in the settings open?
+    fn paged(&self) -> bool {
+        self.page().is_open() || self.rooms().is_open()
+    }
+
     /// Puts the settings to work that count with the cartridge that is in.
     fn apply(&self) {
         let now: [f64; consoles::COUNT] = {
@@ -191,15 +225,14 @@ impl Shared {
     }
 
     /// The settings' turn on the emulator thread, which has the cartridges: a console's page gets what is pressed, and the clocks
-    /// are set. The handheld is away.
-    fn settings(&self, keeper: &mut keeper::Keeper, machine: &mut emu::Machine, raw: Option<&keys::Raw>) {
+    /// are set. The handheld is away. So far the mouse was `moved`.
+    fn settings(&self, keeper: &mut keeper::Keeper, machine: &mut emu::Machine, raw: Option<&keys::Raw>, moved: u32) {
         let data = || self.app().data.clone();
         if self.set_clocks.swap(false, Ordering::Relaxed) {
             let found = clock::go(keeper, machine, &data(), None, true);
             self.note(&found);
             self.page().tell(found, self.paused());
         }
-        let moved = self.moved.swap(0, Ordering::Relaxed);
         let mut page = self.page();
         if !page.is_open() {
             if let Some(raw) = raw {
@@ -229,6 +262,31 @@ impl Shared {
         self.page().found(console, found);
     }
 
+    /// The same for the link cable's page.
+    fn cable(&self, cable: &mut cable::Cable, machine: &mut emu::Machine, raw: Option<&keys::Raw>, moved: u32) {
+        let mut page = self.rooms();
+        if !page.is_open() {
+            if let Some(raw) = raw {
+                page.used(raw);
+            }
+            return;
+        }
+        let letters = if page.writes() && raw.is_some() { keys::letters(&self.host) } else { 0 };
+        let ask = page.turn(raw, letters, keys::pointer(&self.host), moved, self.paused());
+        let pointer = page.pointer();
+        drop(page);
+        if let Some(shows) = pointer {
+            self.host.input().set_cursor_visible(shows);
+        }
+        match ask {
+            None => {}
+            Some(rooms::Ask::Open { hidden }) => cable.open(machine, hidden),
+            Some(rooms::Ask::Enter { code, hidden }) => cable.enter(machine, &code, hidden),
+            Some(rooms::Ask::Leave) => cable.leave(machine),
+            Some(rooms::Ask::Agree) => cable.agree(machine),
+        }
+    }
+
     /// Writes down what time it is now in the games whose clocks were set.
     fn note(&self, found: &[clock::Found]) {
         let real = keeper::now().week;
@@ -247,16 +305,17 @@ impl Shared {
     }
 
     /// The phone app opened or closed (script thread).
-    fn handheld(&self, out: bool) {
+    fn handheld(&self, out: bool) -> bool {
         let mut a = self.app();
+        let was = a.out;
         if out {
             a.from_pause = false;
-            a.since = Instant::now();
         }
         a.out = out;
         if self.hand().is_some_and(hand::Hand::is_seen) && (out || self.hand().is_some_and(hand::Hand::is_phone)) {
             self.cover.fall();
         }
+        was
     }
 
     /// The pause menu or loading; also while the phone is up.
@@ -274,6 +333,24 @@ impl Shared {
     }
 }
 
+/// Starts the link cable's program, which lies next to this library, with the internet that PengVIn gives it.
+fn cable_program(host: Host) -> cable::Starter {
+    Box::new(move |socket| {
+        let program = Path::new(host.mod_dir()).join("cable");
+        // Not everything that unpacks a zip keeps that it is one.
+        let _ = std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755));
+        let [program, socket] = [&program, socket].map(|p| p.to_str().unwrap_or_default());
+        let run = host.programs().start(&[program, socket], None, 0, true)?;
+        // It would end if nobody took what it says.
+        for out in [run.output, run.errors] {
+            std::thread::Builder::new().name("game-device-log".into()).spawn(move || {
+                BufReader::new(out).lines().map_while(Result::ok).for_each(|l| host.log(LogLevel::Warn, &format!("link cable: {l}")));
+            })?;
+        }
+        Ok(())
+    })
+}
+
 fn emulate(shared: &Shared, mut machine: emu::Machine) {
     let mut was_out = false;
     let mut console = None;
@@ -286,13 +363,14 @@ fn emulate(shared: &Shared, mut machine: emu::Machine) {
     let mut closing: Option<Instant> = None;
     let mut alone = false;
     let mut leaving: Option<Instant> = None;
+    let mut cable = cable::Cable::new(shared.app().data.clone(), cable_program(shared.host));
     let mut keeper = keeper::Keeper::new(shared.app().data.clone());
     let mut desk = bill::Desk::new(shared.bill.clone());
     let mut counter = atm::Counter::new(shared.host, shared.app().data.clone());
     let mut extras = shared.extras.load(Ordering::Relaxed);
     counter.show(extras);
     while !shared.quit.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(4));
+        cable.rest(&mut machine, Duration::from_millis(4));
         let input = shared.host.input();
         let raw = keys::read(&shared.host);
         let focused = input.window_focused();
@@ -306,10 +384,19 @@ fn emulate(shared: &Shared, mut machine: emu::Machine) {
                 counter.show(extras);
             }
             counter.tick(&mut keeper, &mut machine, &raw, focused, f32::from_bits(shared.volume.load(Ordering::Relaxed)));
-            shared.settings(&mut keeper, &mut machine, focused.then_some(&raw));
+            let (raw, moved) = (focused.then_some(&raw), shared.moved.swap(0, Ordering::Relaxed));
+            shared.settings(&mut keeper, &mut machine, raw, moved);
+            shared.cable(&mut cable, &mut machine, raw, moved);
         }
-        let paged = shared.page().is_open();
+        let paged = shared.paged();
         let mut app = shared.app();
+        cable.turn(&mut machine, &mut app);
+        cable.log().iter().for_each(|l| shared.host.log(LogLevel::Info, &format!("link cable: {l}")));
+        cable.calls(app.out || paged).iter().for_each(|c| shared.host.toast(c, 8_000));
+        shared.rooms().see(cable.view());
+        if was_out && !app.out && machine.is_linked() {
+            shared.host.toast(cable::WAITS, 8_000);
+        }
         if app.out && !was_out {
             counter.close();
             glass.forget();
@@ -346,7 +433,7 @@ fn emulate(shared: &Shared, mut machine: emu::Machine) {
             alone = busy;
         }
         if !app.out {
-            app.close(&mut machine);
+            app.rest(&mut machine);
             shared.keys.store(0, Ordering::Relaxed);
             grip::press(pad, 0);
             drop(app);
@@ -407,11 +494,13 @@ fn emulate(shared: &Shared, mut machine: emu::Machine) {
         shared.keys.store(keys::on_handheld(game, system), Ordering::Relaxed);
         if play {
             machine.run(game, if raw.fast() { 3 } else { 1 });
+            cable.send(&mut machine);
         } else {
             machine.pause();
         }
     }
-    shared.app().close(&mut machine);
+    cable.leave(&mut machine);
+    shared.app().rest(&mut machine);
 }
 
 /// The look at the handheld, on the script thread.
@@ -427,6 +516,14 @@ struct Closer {
     step: bool,
 }
 
+/// The buttons in the settings: two pages, and "Set RTC" for all cartridges.
+#[derive(Clone, Copy)]
+enum Button {
+    Cable,
+    SetClocks,
+    Console(Console),
+}
+
 struct GameDevice {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -436,9 +533,13 @@ struct GameDevice {
     swap: Mutex<(phoneswap::Swap, Option<Instant>)>,
     closer: Mutex<Closer>,
     grip: Mutex<grip::Grip>,
-    /// The settings' rows in PengVIn's list, and its buttons: "Set RTC" and one for each console.
+    /// What the other hand holds, while it can't be seen.
+    hidden: Mutex<Option<[u64; 2]>>,
+    /// The character's health while the handheld was out, a few seconds ago and now.
+    health: Mutex<(Instant, [i32; 2])>,
+    /// The settings' rows in PengVIn's list, and its buttons.
     rows: OnceLock<[Option<ConfigId>; consoles::COUNT]>,
-    buttons: OnceLock<Vec<(ConfigId, Option<Console>)>>,
+    buttons: OnceLock<Vec<(ConfigId, Button)>>,
     /// The shell colour the body textures show now; None = they are the phone's own.
     dressed: Mutex<Option<u32>>,
 }
@@ -560,6 +661,26 @@ impl GameDevice {
         ready.then(|| self.phone_in_hand(ped)).flatten().map(|(e, left, _)| (e, left))
     }
 
+    /// Both hands hold the Game Boy, so whatever the other one had, a drink for example, would be right in front of it. It
+    /// can't be seen until the Game Boy is put away.
+    fn other_hand(&self, ped: Option<[u64; 2]>, held: Option<([u64; 2], bool)>) {
+        let mut hidden = self.hidden.lock().unwrap_or_else(|e| e.into_inner());
+        let now = ped.zip(held).and_then(|(p, (phone, left))| {
+            self.call::<2>(IN_HAND[usize::from(!left)], &p).filter(|e| *e != [0, 0] && *e != phone)
+        });
+        if *hidden == now {
+            return;
+        }
+        let show = |[a, b]: [u64; 2], on: bool| self.call::<1>(SET_ENTITY_VISIBLE, &[a, b, u64::from(on), 0]);
+        if let Some(e) = hidden.take().filter(|e| self.is(DOES_ENTITY_EXIST, e)) {
+            show(e, true);
+        }
+        if let Some(e) = now.filter(|e| self.is(IS_ENTITY_VISIBLE, e)) {
+            show(e, false);
+            *hidden = Some(e);
+        }
+    }
+
     /// The right stick (or Page Up / Down) moves the view closer or farther and the zoom button takes the
     /// next step; it opens the way the setting says. Gives how strongly the LCD has to glow.
     fn closer(&self, ped: Option<[u64; 2]>, held: Option<[u64; 2]>) -> f32 {
@@ -608,7 +729,7 @@ impl GameDevice {
     }
 
     fn toggle(&self) {
-        if self.shared.page().is_open() {
+        if self.shared.paged() {
             return;
         }
         let mut a = self.shared.app();
@@ -632,10 +753,22 @@ impl GameDevice {
         }
         let in_scene = || ped.is_some_and(|p| self.is(PED_HAS_USE_SCENARIO_TASK, &p));
         let in_hand = || ped.is_some_and(|p| self.phone_in_hand(p).is_some());
-        if hand.tick(!dead, in_hand, in_scene) && let Some([p0, p1]) = ped {
+        let health = || ped.and_then(|p| self.call::<1>(GET_ENTITY_HEALTH, &p)).map_or(0, |r| r[0] as i32);
+        {
+            let mut last = self.health.lock().unwrap_or_else(|e| e.into_inner());
+            if hand.is_open() && last.0.elapsed() > HEALTH {
+                *last = (Instant::now(), [last.1[1], health()]);
+            }
+        }
+        let well = || {
+            let before = self.health.lock().unwrap_or_else(|e| e.into_inner()).1[0];
+            ped.is_some_and(|[p0, p1]| self.is(GET_IS_TASK_ACTIVE, &[p0, p1, ON_FOOT]) || self.is(PED_HAS_USE_SCENARIO_TASK, &[p0, p1])) && health() >= before
+        };
+        if hand.tick(!dead, in_hand, in_scene, well) && let Some([p0, p1]) = ped {
             self.call::<1>(CLEAR_PED_TASKS, &[p0, p1, 1, 0]);
         }
         let held = ped.and_then(|p| self.held(p));
+        self.other_hand(ped, held);
         let able = !dead && ped.is_some_and(|[p0, p1]| !self.is(IS_PED_RAGDOLL, &[p0, p1]));
         let looks = || self.closer.lock().unwrap_or_else(|e| e.into_inner()).zoom.is_on();
         let looked = looks();
@@ -658,7 +791,6 @@ fn open_from_pause(user: usize) -> bool {
     with(user, |m| {
         let mut a = m.shared.app();
         a.from_pause = true;
-        a.since = Instant::now();
         a.out = true;
     })
     .is_some()
@@ -677,6 +809,7 @@ impl NativeMod for GameDevice {
         let last = std::fs::read_to_string(data.join(ZOOM_FILE)).ok().and_then(|t| t.trim().parse::<f32>().ok());
         let last = last.filter(|z| z.is_finite()).unwrap_or(zoom::STEPS[SETTINGS[consoles::OPENS].first as usize - 1]);
         let values = Values::read(data.join(CONSOLES_FILE));
+        let rooms = Mutex::new(rooms::Page::new(&data));
         let shared = Arc::new(Shared {
             host,
             app: Mutex::new(App::new(data)),
@@ -692,6 +825,7 @@ impl NativeMod for GameDevice {
             away: AtomicU32::new(0),
             page: Mutex::default(),
             moved: AtomicU32::new(0),
+            rooms,
             set_clocks: AtomicBool::new(false),
             zoom: AtomicU32::new(last.clamp(zoom::MIN, zoom::MAX).to_bits()),
             chords: OnceLock::new(),
@@ -707,11 +841,7 @@ impl NativeMod for GameDevice {
         shared.apply();
         skin::register(&shared.host);
         let tell = Arc::downgrade(&shared);
-        let changed = move |out| {
-            if let Some(s) = tell.upgrade() {
-                s.handheld(out);
-            }
-        };
+        let changed = move |out| tell.upgrade().is_some_and(|s| s.handheld(out));
         let picture = icon::draw(0);
         match hand::Hand::new(host, (icon::SIDE, icon::SIDE, &picture), Box::new(changed)) {
             Some(h) => _ = shared.hand.set(h),
@@ -726,6 +856,8 @@ impl NativeMod for GameDevice {
             swap: Mutex::new((phoneswap::Swap::default(), None)),
             closer: Mutex::new(Closer { zoom: zoom::Zoom::default(), glow: glow::Glow::default(), last: Instant::now(), out: false, held: (false, Instant::now()), step: false }),
             grip: Mutex::new(grip::Grip::default()),
+            hidden: Mutex::default(),
+            health: Mutex::new((Instant::now(), [0; 2])),
             rows: OnceLock::new(),
             buttons: OnceLock::new(),
             dressed: Mutex::new(None),
@@ -759,11 +891,12 @@ impl NativeMod for GameDevice {
         s.bill.show(s.extras.load(Ordering::Relaxed));
         let button = |key: &str, label: &str, about: &str| cfg.register_button(key, label, about, on_button, user);
         let mut buttons = Vec::new();
-        buttons.extend(button("clocks", page::SET_RTC, SET_RTC_ABOUT).map(|id| (id, None)));
+        buttons.extend(button("cable", rooms::NAME, CABLE_ABOUT).map(|id| (id, Button::Cable)));
+        buttons.extend(button("clocks", page::SET_RTC, SET_RTC_ABOUT).map(|id| (id, Button::SetClocks)));
         for c in Console::ALL {
             let clock = if c.has_clocks() { ", and Set RTC for their clocks" } else { "" };
             let about = format!("Opens the settings that only count for {} cartridges{clock}.", c.name());
-            buttons.extend(button(&format!("{c:?}").to_lowercase(), c.name(), &about).map(|id| (id, Some(c))));
+            buttons.extend(button(&format!("{c:?}").to_lowercase(), c.name(), &about).map(|id| (id, Button::Console(c))));
         }
         let _ = self.buttons.set(buttons);
         if host
@@ -855,6 +988,11 @@ impl NativeMod for GameDevice {
             page.draw(surface, &self.shared.values(), self.shared.paused());
         }
         drop(page);
+        let mut rooms = self.shared.rooms();
+        if rooms.is_open() {
+            rooms.draw(surface);
+        }
+        drop(rooms);
         // In the pause menu there is no phone: the handheld is drawn over it.
         let up = self.shared.flat.load(Ordering::Relaxed);
         let mut lift = self.lift.lock().unwrap_or_else(|e| e.into_inner());
@@ -919,18 +1057,19 @@ unsafe extern "C" fn on_extras(user: usize, _: ConfigId, on: bool) {
 unsafe extern "C" fn on_button(user: usize, id: ConfigId) {
     with(user, |m| {
         let s = &m.shared;
-        match m.buttons.get().and_then(|b| b.iter().find(|b| b.0 == id)) {
-            // Nobody would take what is pressed on the page.
-            _ if s.quit.load(Ordering::Relaxed) => {}
-            Some((_, None)) => s.set_clocks.store(true, Ordering::Relaxed),
-            Some((_, Some(console))) => {
-                s.page().open(*console, s.paused());
-                // Not even the rest of this press reaches the menu behind the page.
-                s.block.store(ALL, Ordering::Relaxed);
-                s.block_game();
-            }
-            None => {}
+        // Nobody would take what is pressed on a page.
+        if s.quit.load(Ordering::Relaxed) {
+            return;
         }
+        match m.buttons.get().and_then(|b| b.iter().find(|b| b.0 == id)).map(|b| b.1) {
+            Some(Button::SetClocks) => return s.set_clocks.store(true, Ordering::Relaxed),
+            Some(Button::Console(console)) => s.page().open(console, s.paused()),
+            Some(Button::Cable) => s.rooms().open(s.paused()),
+            None => return,
+        }
+        // Not even the rest of this press reaches the menu behind the page.
+        s.block.store(ALL, Ordering::Relaxed);
+        s.block_game();
     });
 }
 unsafe extern "C" fn on_script(user: usize, _thread: usize, frame: u32) -> bool {

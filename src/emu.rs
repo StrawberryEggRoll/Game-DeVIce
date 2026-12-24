@@ -1,6 +1,7 @@
 //! The emulator thread: owns the C cores (they are not thread safe), paces frames, keeps saves.
 
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -8,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::audio::Audio;
 
-use crate::pk::game::{Memory, WEEK};
+use crate::pk::game::{self, Memory, WEEK};
+use crate::pk::rom;
+use crate::port::{self, Plug};
 use crate::{app, brought, keeper};
 
 #[repr(C)]
@@ -37,6 +40,7 @@ unsafe extern "C" {
     fn digamma_close();
     fn digamma_gb_memory(work: *mut *mut u8, work_size: *mut usize, cartridge: *mut *mut u8, cartridge_size: *mut usize) -> c_int;
     fn digamma_gb_touched();
+    fn digamma_gb_state_ram(state: *const u64, size: usize, ram_size: *mut usize) -> *const u8;
     fn digamma_gb_clock() -> c_int;
     fn digamma_gb_clock_read(since: *mut i64, halted: *mut i64);
     fn digamma_gb_clock_set(since: i64, halted: i64);
@@ -159,7 +163,12 @@ pub static FRAME: Mutex<Frame> = Mutex::new(Frame { rgba: Vec::new(), width: 0, 
 
 struct Loaded {
     system: System,
+    /// Relative to `<data>/roms`.
+    name: String,
+    save: PathBuf,
+    /// Where the game goes on when it is put in again, and the state that the player saved in the handheld's menu.
     state: PathBuf,
+    menu: PathBuf,
     tag: [u8; 20],
     /// The cartridge has a clock: where it is kept between sessions, and what stands there.
     clock: Option<(PathBuf, Clock)>,
@@ -215,12 +224,66 @@ fn write_clock(file: &Path, (since, halted): Clock) -> std::io::Result<()> {
     std::fs::write(file, format!("{since} {halted}\n"))
 }
 
+/// Where a game is when its cartridge has just been put in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Start {
+    Beginning,
+    /// Where it was when the handheld was put away.
+    There,
+    /// At its beginning, because its save is another one now than it was there.
+    OtherSave,
+}
+
+/// A state, for the core to go back to.
+struct State {
+    words: Vec<u64>,
+    size: usize,
+}
+
+impl State {
+    /// From the disk, for the cartridge with this tag. It has to be the one in the machine.
+    fn read(file: &Path, tag: &[u8; 20]) -> Result<Self, String> {
+        let file = std::fs::read(file).map_err(|_| "no saved state".to_owned())?;
+        // SAFETY: emulator thread only.
+        let size = unsafe { digamma_state_size() };
+        if size == 0 || file.len() != 20 + size || file[..20] != *tag {
+            return Err("that state belongs to another cartridge or version".into());
+        }
+        let mut words = vec![0u64; size.div_ceil(8)];
+        for (w, c) in words.iter_mut().zip(file[20..].chunks(8)) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            *w = u64::from_ne_bytes(b);
+        }
+        Ok(Self { words, size })
+    }
+
+    /// What was on the cartridge at that moment. Only known for the Game Boy's.
+    fn ram(&self) -> Option<&[u8]> {
+        let mut size = 0;
+        // SAFETY: emulator thread only; the core gives a place inside `words`, which are `size` bytes long.
+        unsafe {
+            let at = digamma_gb_state_ram(self.words.as_ptr(), self.size, &mut size);
+            (!at.is_null()).then(|| std::slice::from_raw_parts(at, size))
+        }
+    }
+}
+
 /// The one loaded cartridge. Only the emulator thread may hold one.
 pub struct Machine {
     data: PathBuf,
     loaded: Option<Loaded>,
+    /// Counts the games that were begun, see `session`.
+    session: u32,
+    /// The link cable, while it is in the Game Boy's port. With which keys the game goes on when something comes over it, and
+    /// whether it does.
+    plug: Option<Plug>,
+    keys: u16,
+    plays: bool,
     next: Instant,
     autosave: Instant,
+    #[cfg(test)]
+    pub count: u64,
 }
 
 fn tag(rom: &[u8]) -> [u8; 20] {
@@ -244,13 +307,12 @@ impl Machine {
         let _ = OUT.set(Mutex::new(Out { audio, volume, stream: 0, format: (0, 0), muted: true }));
         // SAFETY: `sink` lives as long as the library, which is never unloaded.
         unsafe { digamma_set_audio_sink(Some(sink)) };
-        Self { data, loaded: None, next: Instant::now(), autosave: Instant::now() }
+        Self::silent(data)
     }
 
-    /// One without sound, for tests.
-    #[cfg(test)]
+    /// One without sound.
     pub fn silent(data: PathBuf) -> Self {
-        Self { data, loaded: None, next: Instant::now(), autosave: Instant::now() }
+        Self { data, loaded: None, session: 0, plug: None, keys: 0, plays: false, next: Instant::now(), autosave: Instant::now(), #[cfg(test)] count: 0 }
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -258,7 +320,7 @@ impl Machine {
     }
 
     /// `name` is relative to `<data>/roms`.
-    pub fn load(&mut self, name: &str, resume: bool) -> Result<(), String> {
+    pub fn load(&mut self, name: &str, resume: bool) -> Result<Start, String> {
         self.unload();
         FRAME.lock().unwrap_or_else(|e| e.into_inner()).width = 0;
         let system = system_of(name).ok_or("unknown cartridge type")?;
@@ -282,10 +344,10 @@ impl Machine {
             let msg = unsafe { CStr::from_ptr(digamma_load_message(system as c_int, status)) };
             return Err(msg.to_string_lossy().into_owned());
         }
-        self.loaded = Some(Loaded { system, state, tag: tag(&bytes), clock: None, ran: false });
-        if resume {
-            let _ = self.load_state();
-        }
+        let menu = state.with_extension("menu.state");
+        self.loaded = Some(Loaded { system, name: name.to_owned(), save, state, menu, tag: tag(&bytes), clock: None, ran: false });
+        self.session += 1;
+        let start = if resume { self.resume() } else { Start::Beginning };
         if has_clock(system) {
             let kept = read_clock(&clock_file);
             if let Some(kept) = kept {
@@ -296,6 +358,31 @@ impl Machine {
             }
         }
         self.next = Instant::now();
+        Ok(start)
+    }
+
+    /// Puts the game where it was when the handheld was put away. If its save is another one now, because the player has copied one
+    /// there, or everything ended while something was being written, that one counts. With a save that isn't the one it left behind
+    /// a game may stop. The state then stays for "Load state".
+    fn resume(&mut self) -> Start {
+        let Some(l) = &self.loaded else { return Start::Beginning };
+        let (name, file, menu) = (l.name.clone(), l.state.clone(), l.menu.clone());
+        let Ok(state) = State::read(&file, &l.tag) else { return Start::Beginning };
+        if state.ram().is_some_and(|then| self.ram(|_, now| now != then) == Some(true)) {
+            let _ = if menu.is_file() { keeper::copy(&self.data, &name, keeper::RESUME).and_then(|()| std::fs::remove_file(&file)) } else { std::fs::rename(&file, &menu) };
+            return Start::OtherSave;
+        }
+        if self.go_to(&state).is_ok() { Start::There } else { Start::Beginning }
+    }
+
+    fn go_to(&mut self, state: &State) -> Result<(), String> {
+        // SAFETY: emulator thread only; an aligned buffer of `size` bytes that this build wrote for this cartridge.
+        if unsafe { digamma_state_read(state.words.as_ptr(), state.size) } != 0 {
+            return Err("the state could not be restored".into());
+        }
+        if let Some(l) = &mut self.loaded {
+            l.ran = true;
+        }
         Ok(())
     }
 
@@ -349,7 +436,7 @@ impl Machine {
         self.keep_clock();
     }
 
-    pub fn save_state(&mut self) -> Result<(), String> {
+    fn write_state(&self, to: &Path) -> Result<(), String> {
         let l = self.loaded.as_ref().ok_or("no cartridge")?;
         // SAFETY: emulator thread only.
         let size = unsafe { digamma_state_size() };
@@ -358,15 +445,44 @@ impl Machine {
         }
         let mut buf = vec![0u64; size.div_ceil(8)];
         // SAFETY: the buffer is 8-byte aligned and at least `size` bytes.
-        if unsafe { digamma_state_write(buf.as_mut_ptr(), size) } != 0 {
+        let mut write = || unsafe { digamma_state_write(buf.as_mut_ptr(), size) };
+        if (if self.is_linked() { port::without(write) } else { write() }) != 0 {
             return Err("the state could not be captured".into());
         }
         let mut file = l.tag.to_vec();
         file.extend(buf.iter().flat_map(|w| w.to_ne_bytes()).take(size));
-        let tmp = l.state.with_extension("tmp");
-        std::fs::write(&tmp, &file)
-            .and_then(|()| std::fs::rename(&tmp, &l.state))
-            .map_err(|e| format!("can't write the state: {e}"))
+        let tmp = to.with_extension("tmp");
+        std::fs::write(&tmp, &file).and_then(|()| std::fs::rename(&tmp, to)).map_err(|e| format!("can't write the state: {e}"))
+    }
+
+    /// "Save state" in the handheld's menu.
+    pub fn save_state(&mut self) -> Result<(), String> {
+        let to = self.loaded.as_ref().ok_or("no cartridge")?.menu.clone();
+        if !self.is_settled() {
+            return Err("the cable is busy, try again".into());
+        }
+        self.write_state(&to)
+    }
+
+    /// "Load state" there. What the game had saved by then comes back with it, because with another save it may stop. The one of now
+    /// is copied first.
+    pub fn load_state(&mut self) -> Result<(), String> {
+        let l = self.loaded.as_ref().ok_or("no cartridge")?;
+        let state = State::read(&l.menu, &l.tag).or_else(|_| State::read(&l.state, &l.tag))?;
+        let name = l.name.clone();
+        self.begin_anew();
+        let other = state.ram().filter(|then| self.ram(|_, now| now != *then) == Some(true));
+        if other.is_some() {
+            self.store()?;
+            keeper::copy(&self.data, &name, keeper::LOAD).map_err(|_| "can't copy the save")?;
+        }
+        self.go_to(&state)?;
+        if let Some(then) = other {
+            self.ram(|_, now| now.copy_from_slice(then));
+            // SAFETY: emulator thread only.
+            unsafe { digamma_gb_touched() };
+        }
+        Ok(())
     }
 
     /// Is the game in the middle of something, i.e. has it run? Else there is only what it saved on the cartridge.
@@ -374,31 +490,8 @@ impl Machine {
         self.loaded.as_ref().is_some_and(|l| l.ran)
     }
 
-    pub fn load_state(&mut self) -> Result<(), String> {
-        let l = self.loaded.as_ref().ok_or("no cartridge")?;
-        let file = std::fs::read(&l.state).map_err(|_| "no saved state".to_owned())?;
-        // SAFETY: emulator thread only.
-        let size = unsafe { digamma_state_size() };
-        if size == 0 || file.len() != 20 + size || file[..20] != l.tag {
-            return Err("that state belongs to another cartridge or version".into());
-        }
-        let mut buf = vec![0u64; size.div_ceil(8)];
-        for (w, c) in buf.iter_mut().zip(file[20..].chunks(8)) {
-            let mut b = [0u8; 8];
-            b[..c.len()].copy_from_slice(c);
-            *w = u64::from_ne_bytes(b);
-        }
-        // SAFETY: aligned buffer of `size` bytes written by this build for this cartridge.
-        if unsafe { digamma_state_read(buf.as_ptr(), size) } != 0 {
-            return Err("the state could not be restored".into());
-        }
-        if let Some(l) = &mut self.loaded {
-            l.ran = true;
-        }
-        Ok(())
-    }
-
     pub fn unload(&mut self) {
+        self.unplug();
         self.keep_clock();
         if self.loaded.take().is_some() {
             // SAFETY: emulator thread only.
@@ -410,12 +503,46 @@ impl Machine {
         silence(true);
     }
 
-    /// Cartridge battery to disk (cheap when nothing changed).
+    /// Cartridge battery to disk (cheap when nothing changed). True = something has.
+    fn battery(&mut self) -> bool {
+        let Some(l) = &self.loaded else { return false };
+        // Every time it is written it is a new file.
+        let file = || std::fs::metadata(&l.save).ok().map(|m| (m.ino(), m.mtime(), m.mtime_nsec()));
+        let was = file();
+        // SAFETY: emulator thread only.
+        unsafe { digamma_save() };
+        file() != was
+    }
+
+    /// Writes down what has changed. A new save takes the place where the game is along, or the next time that would be the one from
+    /// before (`resume`). While the cable is in only the save is written: should all end there, the game starts from that and not in
+    /// the middle of a trade.
     pub fn flush(&mut self) {
+        // What rests on a guess is not to be kept.
+        if !self.is_settled() {
+            return;
+        }
         self.keep_clock();
-        if self.loaded.is_some() {
-            // SAFETY: emulator thread only.
-            unsafe { digamma_save() };
+        if self.battery() && !self.is_linked() {
+            let _ = self.write_place();
+        }
+    }
+
+    /// Writes down everything. The save goes first: should all end in between, it is the one that counts.
+    pub fn store(&mut self) -> Result<(), String> {
+        if self.is_linked() {
+            self.begin_anew();
+        }
+        self.keep_clock();
+        self.battery();
+        self.write_place()
+    }
+
+    /// Where the game is now, if it has run.
+    fn write_place(&self) -> Result<(), String> {
+        match &self.loaded {
+            Some(l) if l.ran => self.write_state(&l.state),
+            _ => Ok(()),
         }
     }
 
@@ -453,8 +580,66 @@ impl Machine {
         same == Some(true)
     }
 
+    /// Which game this is: every cartridge that is put in, every restart and every state that is loaded begins another one, and so does
+    /// everything else that takes the cable out here. None = there is no cartridge with a link port.
+    pub fn session(&self) -> Option<u32> {
+        self.loaded.as_ref().filter(|l| l.system == System::Gb).map(|_| self.session)
+    }
+
+    /// The loaded cartridge: its name and its file.
+    pub fn cartridge(&self) -> Option<(&str, PathBuf)> {
+        self.loaded.as_ref().map(|l| (l.name.as_str(), self.data.join("roms").join(&l.name)))
+    }
+
+    /// Puts the link cable into the loaded Game Boy's port. One of the two sides is the host.
+    pub fn plug(&mut self, host: bool) {
+        self.unplug();
+        if self.session().is_some() {
+            self.plug = Some(Plug::new(host));
+        }
+    }
+
+    /// Takes it out.
+    pub fn unplug(&mut self) {
+        if let Some(plug) = self.plug.take() {
+            plug.pull();
+        }
+    }
+
+    /// The game that the other side was linked with is over.
+    fn begin_anew(&mut self) {
+        self.unplug();
+        self.session += 1;
+    }
+
+    pub fn is_linked(&self) -> bool {
+        self.plug.is_some()
+    }
+
+    /// Nothing that the game has done may still turn out otherwise.
+    fn is_settled(&self) -> bool {
+        self.plug.as_ref().is_none_or(Plug::is_settled)
+    }
+
+    /// The cable, to give it what has come and take what is to go.
+    pub fn cable(&mut self) -> Option<&mut Plug> {
+        self.plug.as_mut()
+    }
+
+    /// Something has come over the cable: deals with it at once, and the game goes on if the other one waits for that.
+    pub fn serve(&mut self) {
+        if self.plays {
+            self.run_linked(1);
+        } else if let Some(plug) = &mut self.plug {
+            plug.attend();
+        }
+    }
+
     pub fn pause(&mut self) {
         silence(true);
+        if std::mem::replace(&mut self.plays, false) {
+            self.flush();
+        }
         self.next = Instant::now();
     }
 
@@ -463,10 +648,25 @@ impl Machine {
         if self.loaded.is_none() {
             return;
         }
+        (self.keys, self.plays) = (keys, true);
+        // Over the cable the two games go at the same speed.
+        let speed = if self.plug.as_ref().is_some_and(|p| !p.is_quiet()) { 1 } else { speed };
         silence(speed > 1);
-        // SAFETY: emulator thread only, with a cartridge loaded.
-        let period = Duration::from_secs_f64(unsafe { digamma_frame_seconds() });
-        let now = Instant::now();
+        if self.is_linked() { self.run_linked(speed) } else { self.run_alone(speed) }
+        if self.autosave.elapsed() > Duration::from_secs(10) && self.is_settled() {
+            self.autosave = Instant::now();
+            self.flush();
+        }
+    }
+
+    /// How long a frame takes.
+    fn period() -> Duration {
+        // SAFETY: emulator thread only.
+        Duration::from_secs_f64(unsafe { digamma_frame_seconds() })
+    }
+
+    fn run_alone(&mut self, speed: u32) {
+        let (period, now) = (Self::period(), Instant::now());
         if now.saturating_duration_since(self.next) > period * 6 {
             self.next = now; // fell behind (stall): don't race to catch up
         }
@@ -477,18 +677,51 @@ impl Machine {
         }
         let total = due * speed;
         for i in 0..total {
-            // SAFETY: as above.
-            unsafe { digamma_frame_with_video(keys, c_int::from(i + 1 == total)) };
+            // SAFETY: emulator thread only, with a cartridge loaded.
+            unsafe { digamma_frame_with_video(self.keys, c_int::from(i + 1 == total)) };
         }
-        if total > 0 {
+        self.has_run_on(total);
+    }
+
+    /// With the cable in a frame can stop halfway, until the other side has said something. One that the other side waits for comes
+    /// early.
+    fn run_linked(&mut self, speed: u32) {
+        let Some(mut plug) = self.plug.take() else { return };
+        let period = Self::period() / speed;
+        let mut done = 0;
+        while done < 4 * speed {
+            let now = Instant::now();
+            if now.saturating_duration_since(self.next) > period * 6 {
+                self.next = now;
+            }
+            plug.attend();
+            if self.next > now && !plug.is_awaited() || !plug.frame(self.keys as u8) {
+                break;
+            }
+            self.next += period;
+            done += 1;
+            self.no_last_words();
+        }
+        self.plug = Some(plug);
+        self.has_run_on(done);
+    }
+
+    fn has_run_on(&mut self, frames: u32) {
+        #[cfg(test)]
+        (self.count += u64::from(frames));
+        if frames > 0 {
             if let Some(l) = &mut self.loaded {
                 l.ran = true;
             }
             self.publish();
         }
-        if self.autosave.elapsed() > Duration::from_secs(10) {
-            self.autosave = now;
-            self.flush();
+    }
+
+    /// In Polished Crystal 3.2.3 whoever loses against another player reads the words of a trainer from before, or what is left of
+    /// them in the memory. Without any words the game goes on as it is meant to.
+    fn no_last_words(&mut self) {
+        if self.is(rom::HASH) {
+            self.ram(|work, _| game::no_last_words(work));
         }
     }
 
@@ -750,7 +983,7 @@ pub mod tests {
             assert!(before < -20 * 365 * DAY, "{what}: {before}");
             let seen = show(&mut m);
             assert!(seen[..5] == [5, 5, 6, 5, 7] && seen[5] == 23, "{what}: {seen:?}");
-            m.save_state().unwrap();
+            m.store().unwrap();
             m.unload();
         }
         // Set to the computer's: whatever the save still says.
@@ -777,7 +1010,7 @@ pub mod tests {
         // Played here already, then another game is copied over it: 3 days, 4 hours and 5 minutes on its clock, an hour ago.
         m.load("clock.gbc", false).unwrap();
         m.frames(0, 5);
-        m.save_state().unwrap();
+        m.store().unwrap();
         m.unload();
         let mut came = vec![0x33; 0x8000];
         for n in [0, 5, 4, 3, 0, 0, 0, 0, 0, 0, now() as u32 - 3600, 0] {
@@ -788,7 +1021,7 @@ pub mod tests {
         m.load("clock.gbc", true).unwrap();
         assert!(!m.has_run() && m.memory().unwrap().sram == [0x33; 0x8000], "the game that came, not the one before");
         assert_eq!(reading(&mut m)[1..], [5, 5, 3, 0]);
-        m.save_state().unwrap();
+        m.store().unwrap();
         m.unload();
         assert_eq!(std::fs::read(&file).unwrap().len(), 0x8000);
         assert!(std::fs::read(data.join("backups/clock as it came.sav")).unwrap() == came);
@@ -804,6 +1037,198 @@ pub mod tests {
         m.frames(0, 5);
         m.unload();
         assert!(std::fs::read(data.join("saves/clock.gba.sav")).unwrap()[..0x20000] == [0x44; 0x20000]);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// Sets the first byte of the cartridge's RAM, as if the game had saved something.
+    fn saves(m: &mut Machine, byte: u8) {
+        let was = m.memory().unwrap();
+        let mut to = was.clone();
+        to.sram[0] = byte;
+        assert!(m.change(&was, &to));
+        m.frames(0, 3);
+    }
+
+    #[test]
+    fn a_place_and_the_save_stay_together() {
+        let data = folder("together");
+        std::fs::write(data.join("roms/clock.gbc"), clock_cartridge()).unwrap();
+        let [save, state, menu] = ["saves/clock.gbc.sav", "states/clock.gbc.state", "states/clock.gbc.menu.state"].map(|f| data.join(f));
+        let _one = alone();
+        let mut m = Machine::silent(data.clone());
+        // Never saved: it goes on where it was all the same.
+        assert_eq!(m.load("clock.gbc", true), Ok(Start::Beginning));
+        m.unload();
+        assert!(!state.exists(), "it hasn't run");
+        m.load("clock.gbc", true).unwrap();
+        m.frames(0, 5);
+        m.store().unwrap();
+        m.unload();
+        assert_eq!((m.load("clock.gbc", true), save.exists()), (Ok(Start::There), false));
+        // The game saves something: both are written at once, and whenever all ends, they fit together.
+        saves(&mut m, 1);
+        m.flush();
+        let first = [&save, &state].map(|f| std::fs::read(f).unwrap());
+        saves(&mut m, 2);
+        m.flush();
+        let second = [&save, &state].map(|f| std::fs::read(f).unwrap());
+        assert!(first[0][0] == 1 && second[0][0] == 2 && first[1] != second[1]);
+        m.frames(0, 3);
+        m.flush();
+        assert!(std::fs::read(&state).unwrap() == second[1], "nothing new was saved");
+        m.unload();
+        assert_eq!((m.load("clock.gbc", true), m.memory().unwrap().sram[0]), (Ok(Start::There), 2));
+        m.unload();
+        // An older place with a newer save: the save counts, and the place stays for "Load state".
+        std::fs::write(&state, &first[1]).unwrap();
+        assert_eq!((m.load("clock.gbc", true), m.has_run()), (Ok(Start::OtherSave), false));
+        assert!(!state.exists() && std::fs::read(&menu).unwrap() == first[1]);
+        m.frames(0, 3);
+        m.load_state().unwrap();
+        assert_eq!(m.memory().unwrap().sram[0], 1, "with what was saved by then");
+        m.unload();
+        assert_eq!(std::fs::read(&save).unwrap()[0], 1);
+        let copied = |end: &str| {
+            let files = std::fs::read_dir(data.join("backups")).unwrap().map(|e| e.unwrap().path());
+            files.filter(|p| p.to_str().unwrap().ends_with(end)).map(|p| (p.file_name().unwrap().to_str().unwrap()[..11].to_owned(), std::fs::read(p).unwrap())).collect::<Vec<_>>()
+        };
+        assert_eq!(copied("sav").iter().map(|(n, b)| (n.as_str(), b[0])).collect::<Vec<_>>(), [("clock befor", 2)]);
+        // The player's own state stays when another place has to make room.
+        m.load("clock.gbc", true).unwrap();
+        m.unload();
+        std::fs::write(&state, &second[1]).unwrap();
+        assert_eq!(m.load("clock.gbc", true), Ok(Start::OtherSave));
+        assert!(!state.exists() && std::fs::read(&menu).unwrap() == first[1]);
+        assert!(copied("state").iter().any(|(n, b)| n == "clock where" && *b == second[1]));
+        m.unload();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn with_the_cable_in_only_the_save_is_written() {
+        let data = folder("linked");
+        std::fs::write(data.join("roms/clock.gbc"), clock_cartridge()).unwrap();
+        let [save, state] = ["saves/clock.gbc.sav", "states/clock.gbc.state"].map(|f| data.join(f));
+        let read = |f: &Path| std::fs::read(f).unwrap();
+        let _one = alone();
+        let mut m = Machine::silent(data.clone());
+        m.load("clock.gbc", true).unwrap();
+        m.frames(0, 5);
+        m.store().unwrap();
+        let (place, session) = (read(&state), m.session());
+        m.plug(true);
+        saves(&mut m, 1);
+        m.flush();
+        assert!(read(&save)[0] == 1 && read(&state) == place, "if all ends now, the game isn't in the middle of a trade");
+        // Everything that takes the cable out here begins another game for the other side, but a state only is one of now.
+        m.save_state().unwrap();
+        assert!(m.is_linked() && m.session() == session);
+        m.store().unwrap();
+        assert!(!m.is_linked() && m.session() == session.map(|s| s + 1) && read(&state) != place);
+        m.plug(false);
+        m.load_state().unwrap();
+        assert!(!m.is_linked() && m.session() == session.map(|s| s + 2));
+        // As if all had ended with the cable in: it goes on from the save.
+        m.plug(false);
+        saves(&mut m, 2);
+        m.flush();
+        m.plug = None;
+        m.loaded = None;
+        assert_eq!((m.load("clock.gbc", true), m.memory().unwrap().sram[0]), (Ok(Start::OtherSave), 2));
+        assert_eq!(m.session(), session.map(|s| s + 3));
+        m.unload();
+        assert_eq!(m.session(), None);
+        m.plug(true);
+        assert!(!m.is_linked(), "there is no port to put it into");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_state_from_the_menu_stays_when_the_handheld_is_put_away() {
+        let data = folder("menu");
+        std::fs::write(data.join("roms/clock.gbc"), clock_cartridge()).unwrap();
+        let _one = alone();
+        let mut m = Machine::silent(data.clone());
+        // Where the game is stands in a byte of the work RAM that the cartridge doesn't use.
+        let goes = |m: &mut Machine, byte: u8| {
+            let was = m.memory().unwrap();
+            let mut to = was.clone();
+            to.wram[0x100] = byte;
+            assert!(m.change(&was, &to));
+            m.frames(0, 3);
+        };
+        let at = |m: &mut Machine| m.memory().unwrap().wram[0x100];
+        m.load("clock.gbc", true).unwrap();
+        goes(&mut m, 1);
+        assert!(m.load_state().is_err());
+        // Before the player has saved one there, the last place does.
+        m.store().unwrap();
+        goes(&mut m, 2);
+        m.load_state().unwrap();
+        assert_eq!(at(&mut m), 1);
+        goes(&mut m, 3);
+        m.save_state().unwrap();
+        goes(&mut m, 4);
+        m.store().unwrap();
+        m.unload();
+        assert_eq!((m.load("clock.gbc", true), at(&mut m)), (Ok(Start::There), 4));
+        m.load_state().unwrap();
+        assert_eq!(at(&mut m), 3);
+        m.unload();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A cartridge that forgets its RAM without power: only the state knows it.
+    #[test]
+    fn a_cartridge_without_a_battery_goes_on_with_its_ram() {
+        let data = folder("no-battery");
+        let mut rom = std::fs::read("tests/demo.gbc").unwrap();
+        (rom[0x147], rom[0x149]) = (0x02, 2);
+        rom[0x14D] = rom[0x134..0x14D].iter().fold(0u8, |n, b| n.wrapping_sub(*b).wrapping_sub(1));
+        std::fs::write(data.join("roms/plain.gb"), rom).unwrap();
+        let _one = alone();
+        let mut m = Machine::silent(data.clone());
+        m.load("plain.gb", true).unwrap();
+        saves(&mut m, 77);
+        m.store().unwrap();
+        m.unload();
+        assert_eq!((m.load("plain.gb", true), m.memory().unwrap().sram[0]), (Ok(Start::There), 77));
+        saves(&mut m, 78);
+        m.load_state().unwrap();
+        assert_eq!(m.memory().unwrap().sram[0], 77);
+        m.unload();
+        assert!(!data.join("saves/plain.gb.sav").exists() && !data.join("backups").exists());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// The real Polished Crystal (DG_PK_ROM) counts how often it opens its save memory, on the cartridge and in the work RAM. With a
+    /// state and a save that don't belong together it stops with "ERROR 011".
+    #[test]
+    fn an_older_state_of_polished_crystal_goes_on() {
+        let Some(rom) = crate::pk::rom::tests::cartridge_file() else { return };
+        let data = folder("older-state");
+        std::fs::copy(rom, data.join("roms/Polished.gbc")).unwrap();
+        let _one = alone();
+        let mut m = Machine::silent(data.clone());
+        m.load("Polished.gbc", false).unwrap();
+        let play = |m: &mut Machine, key: u16| {
+            for _ in 0..6 {
+                m.frames(key, 6);
+                m.frames(0, 90);
+            }
+            let memory = m.memory().unwrap();
+            (m.frames(0, 1), memory.wram[0xffd], memory.sram[0x2d0c])
+        };
+        // To the title screen's menu, then into a new game.
+        play(&mut m, START);
+        m.save_state().unwrap();
+        let count = m.memory().unwrap().wram[0xffd];
+        let then = play(&mut m, A);
+        assert!(then.1 != count && then.1 == then.2.wrapping_add(1), "it has opened it meanwhile: {count} {} {}", then.1, then.2);
+        m.flush();
+        m.load_state().unwrap();
+        assert!(play(&mut m, A) == then);
+        m.unload();
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -824,7 +1249,7 @@ pub mod tests {
             std::fs::write(env("DG_OUT") + ".wram", mem.wram).unwrap();
             std::fs::write(env("DG_OUT") + ".sram", mem.sram).unwrap();
         }
-        m.save_state().unwrap();
+        m.store().unwrap();
         m.unload();
     }
 

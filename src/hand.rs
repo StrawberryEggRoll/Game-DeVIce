@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pengvin_mod::input as inp;
-use pengvin_mod::phone::{App, CLOSED_CALL, Listing, PhoneState};
+use pengvin_mod::phone::{App, CLOSED_AWAY, CLOSED_CALL, Listing, PhoneState};
 use pengvin_mod::{Host, LogLevel};
 
 /// The keys that take the phone out and put it away from its home screen, pressed for the player (the
@@ -27,6 +27,15 @@ const DEAF: Duration = Duration::from_millis(1200);
 /// The home screen is up this soon after the key when the title takes it, and an ended idle scene is over after this long.
 const TAKEN: Duration = Duration::from_millis(400);
 const LEAVING: Duration = Duration::from_millis(900);
+/// After an idle scene the phone's app is open well before the phone is in the hand, but not longer than this.
+const COMES: Duration = Duration::from_millis(3000);
+/// The title puts the phone away when it moves the character itself: the other main character wants to get past, or comes over.
+/// That takes two or three seconds. The handheld comes back as soon as the player has the character again, after this long at
+/// the earliest and at the latest, and only so often a minute.
+const GONE: Duration = Duration::from_millis(1000);
+const OVER: Duration = Duration::from_millis(10_000);
+const OFTEN: usize = 4;
+const MINUTE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
@@ -60,8 +69,14 @@ pub struct Hand {
     deaf: Mutex<Option<Instant>>,
     /// When an idle scene was ended last.
     ended: Mutex<Option<Instant>>,
-    /// Called as the app opens and closes.
-    changed: Box<dyn Fn(bool) + Send + Sync>,
+    /// Since when the phone has been in the hand for the hotkey.
+    came: Mutex<Option<Instant>>,
+    /// Since when the title has had the phone away without the player's doing.
+    taken: Mutex<Option<Instant>>,
+    /// When the handheld came back from that by itself, in the last minute.
+    back: Mutex<Vec<Instant>>,
+    /// Called as the app opens and closes; `true` = the player had the handheld out until then.
+    changed: Box<dyn Fn(bool) -> bool + Send + Sync>,
 }
 
 struct Tile(Arc<Hand>);
@@ -84,14 +99,16 @@ impl App for Tile {
             self.0.seen.store(true, Ordering::Relaxed);
         }
         self.0.open.store(false, Ordering::Relaxed);
-        (self.0.changed)(false);
+        if (self.0.changed)(false) && why == CLOSED_AWAY {
+            *self.0.taken.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         self.0.host.log(LogLevel::Info, &format!("handheld: closed ({why})"));
     }
 }
 
 impl Hand {
     /// Adds the app; None when this PengVIn has no phone apps.
-    pub fn new(host: Host, icon: (u32, u32, &[u8]), changed: Box<dyn Fn(bool) + Send + Sync>) -> Option<Arc<Self>> {
+    pub fn new(host: Host, icon: (u32, u32, &[u8]), changed: Box<dyn Fn(bool) -> bool + Send + Sync>) -> Option<Arc<Self>> {
         let hand = Arc::new(Self {
             host,
             id: AtomicU32::new(0),
@@ -104,6 +121,9 @@ impl Hand {
             down: Mutex::new(None),
             deaf: Mutex::new(None),
             ended: Mutex::new(None),
+            came: Mutex::new(None),
+            taken: Mutex::new(None),
+            back: Mutex::new(Vec::new()),
             changed,
         });
         let listing = Listing { key: "handheld", name: "Game Boy Color", icon: Some(icon), ..Listing::default() };
@@ -157,16 +177,32 @@ impl Hand {
 
     /// Once per script tick. `able`: the character can take the phone out now. `in_hand`: a phone is in its hand. `scene`:
     /// it is in one of the title's idle scenes (arms crossed, looking at the phone, …), as often after loading a game. The
-    /// title takes no phone key in one; `true` = end it.
-    pub fn tick(&self, able: bool, in_hand: impl Fn() -> bool, scene: impl Fn() -> bool) -> bool {
+    /// title takes no phone key in one; `true` = end it. `well`: the player has the character, and nothing has hurt it.
+    pub fn tick(&self, able: bool, in_hand: impl Fn() -> bool, scene: impl Fn() -> bool, well: impl Fn() -> bool) -> bool {
         let phone = self.host.phone();
         let flags = phone.state().flags;
         let (home, free) = (flags & PhoneState::HOME != 0, flags & PhoneState::FREE != 0);
         let (asked, open) = (self.asked.swap(false, Ordering::Relaxed), self.is_open());
         let mut now = self.step.lock().unwrap_or_else(|e| e.into_inner());
         let (was, since) = *now;
+        let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        *taken = taken.filter(|t| !open && !asked && able && t.elapsed() < OVER);
+        let asked = asked || was == Step::Away && taken.is_some_and(|t| t.elapsed() > GONE) && well() && {
+            let mut back = self.back.lock().unwrap_or_else(|e| e.into_inner());
+            back.retain(|b| b.elapsed() < MINUTE);
+            let gone = taken.take().map_or(0.0, |t| t.elapsed().as_secs_f32());
+            let again = back.len() < OFTEN;
+            self.host.log(LogLevel::Info, &format!("handheld: the title took it away {gone:.1} s ago, comes back: {again}"));
+            back.push(Instant::now());
+            again
+        };
         let busy = matches!(was, Step::Raising | Step::Lowering);
-        let (in_hand, scene) = (busy && in_hand(), busy && !free && scene());
+        let mut came = self.came.lock().unwrap_or_else(|e| e.into_inner());
+        let in_hand = (busy || was == Step::Out(true) && came.is_none()) && in_hand();
+        if in_hand {
+            came.get_or_insert_with(Instant::now);
+        }
+        let scene = busy && !free && scene();
         let mut deaf = self.deaf.lock().unwrap_or_else(|e| e.into_inner());
         *deaf = deaf.or_else(|| Some(Instant::now())).filter(|_| (home || in_hand) && !free && !open && !scene);
         let step = match was {
@@ -180,14 +216,18 @@ impl Hand {
             }
             Step::Out(true) if !open && home && !self.rang.load(Ordering::Relaxed) => Step::Lowering,
             Step::Out(_) if !open => Step::Away,
-            // Its home screen can be taken for up when the phone is long gone.
-            Step::Lowering if !home || !in_hand || since.elapsed() > PATIENCE => Step::Away,
+            // Its home screen can be taken for up when the phone is long gone. One that is put away at once may still be on its way.
+            Step::Lowering if !home || since.elapsed() > PATIENCE => Step::Away,
+            Step::Lowering if !in_hand && (came.is_some() || since.elapsed() > COMES) => Step::Away,
             _ => was,
         };
         if step != was {
             self.host.log(LogLevel::Info, &format!("handheld: {step:?} (after {:.1} s)", since.elapsed().as_secs_f32()));
             *now = (step, Instant::now());
             self.raising.store(step == Step::Raising, Ordering::Relaxed);
+            if step == Step::Raising {
+                *came = None;
+            }
         }
         let since = now.1;
         if step == Step::Raising && free {
@@ -213,7 +253,8 @@ impl Hand {
             Step::Raising if in_hand => lost.and_then(|at| tap(PUT_AWAY, at)),
             Step::Raising if home => lost.and_then(|at| tap(TAKE_OUT, at)),
             Step::Raising => tap(TAKE_OUT, since),
-            Step::Lowering if free => tap(PUT_AWAY, since),
+            Step::Lowering if !in_hand => None,
+            Step::Lowering if free => tap(PUT_AWAY, came.map_or(since, |c| since.max(c))),
             Step::Lowering => lost.and_then(|at| tap(PUT_AWAY, at)),
             _ => None,
         };

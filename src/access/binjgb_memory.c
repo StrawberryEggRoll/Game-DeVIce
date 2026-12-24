@@ -1,6 +1,21 @@
-/* The Game Boy core together with a way into its memory, for the save editor, and a cartridge clock that
- * keeps real time. The core's own file is included as it is; the build compiles this one in its place,
- * because the machine's layout is private to it. */
+/* The Game Boy core together with a way into its memory, for the save editor, a cartridge clock that
+ * keeps real time, and a link port that a cable can be plugged into. The core's own file is included as it
+ * is; the build compiles this one in its place, because the machine's layout is private to it. */
+#include "binjgb_port.h"
+
+/* The core names what it does through HOOK, for a debugger. Only the writes to its registers are of use
+ * here; all the other names stay empty. */
+#define PORT_SECOND(a, b, ...) b
+#define PORT_PICK(...) PORT_SECOND(__VA_ARGS__)
+#define PORT_NOTHING(...)
+#define PORT_WRITTEN(addr, name, value) port_written(e, addr)
+#define PORT_HOOK_write_io_asb ~, PORT_WRITTEN
+#define HOOK(name, ...) PORT_PICK(PORT_HOOK_##name, PORT_NOTHING, ~)(__VA_ARGS__)
+#define HOOK0(name)
+
+struct Emulator;
+static void port_written(struct Emulator *e, unsigned addr);
+
 #include "vendor/binjgb/emulator.c"
 
 #include <time.h>
@@ -15,6 +30,14 @@ uint8_t *digamma_binjgb_cartridge_ram(Emulator *e, size_t *size)
 {
     *size = e->state.ext_ram.size;
     return e->state.ext_ram.data;
+}
+
+/* The cartridge RAM as it was when this state was written. */
+const uint8_t *digamma_binjgb_state_ram(const void *state, size_t *size)
+{
+    const EmulatorState *then = state;
+    *size = then->ext_ram.size;
+    return then->ext_ram.data;
 }
 
 /* The clock on an MBC3 cartridge. The core works it out from how long the machine has run, so it stands
@@ -109,4 +132,114 @@ void digamma_gb_clock_set(int64_t since, int64_t halted)
     rtc.since = since;
     rtc.halted = halted;
     rtc.latch = ~(Ticks)0;
+}
+
+/* ---- the link port
+ *
+ * Without a cable the core plays the empty port itself: a byte sent at the Game Boy's own clock comes back as
+ * FF, and one that waits for another Game Boy's clock waits for ever. With the cable in, the port's clock
+ * stands still here and a byte ends when it is told to, so it can take as long as the other side needs. */
+
+static struct {
+    int in;       /* the cable is in */
+    int written;  /* the game has set the port going, or stopped it, since it was last looked at */
+} port;
+
+static void port_written(Emulator *e, unsigned addr)
+{
+    if (port.in && addr == IO_SC_ADDR) {
+        port.written = 1;
+        /* The run ends after this instruction. */
+        e->state.event |= DIGAMMA_PORT_EVENT;
+    }
+}
+
+static void port_stand_still(Emulator *e)
+{
+    /* The core moves the port on from here to now, and here is always still to come. */
+    SERIAL.sync_ticks = TICKS + ((Ticks)1 << 60);
+    SERIAL.next_intr_ticks = INVALID_TICKS;
+    calculate_next_intr(e);
+}
+
+void digamma_binjgb_port_plug(Emulator *e, int in)
+{
+    port.in = in;
+    port.written = in;
+    if (in) {
+        port_stand_still(e);
+        return;
+    }
+    SERIAL.sync_ticks = TICKS;
+    SERIAL.tick_count = 0;
+    SERIAL.transferred_bits = 0;
+    calculate_next_serial_intr(e);
+}
+
+struct digamma_port digamma_binjgb_port(Emulator *e)
+{
+    struct digamma_port now = {
+        .now = (int64_t)TICKS,
+        .byte = SERIAL_TICKS * (CPU_SPEED.speed == SPEED_NORMAL ? 8 : 4),
+        .out = SERIAL.sb,
+        .doing = !SERIAL.transferring ? DIGAMMA_PORT_IDLE :
+                 SERIAL.clock == SERIAL_CLOCK_INTERNAL ? DIGAMMA_PORT_SENDS : DIGAMMA_PORT_LISTENS,
+        .written = (uint8_t)port.written,
+    };
+    if (port.written)
+        port_stand_still(e);
+    port.written = 0;
+    return now;
+}
+
+/* The byte that was on its way is over: `in` came for the one that was in the port. */
+void digamma_binjgb_port_end(Emulator *e, uint8_t in)
+{
+    SERIAL.sb = in;
+    SERIAL.transferring = 0;
+    SERIAL.transferred_bits = 0;
+    SERIAL.tick_count = 0;
+    INTR.new_if |= IF_SERIAL;
+}
+
+/* Everything that makes the machine what it is at this moment, to come back to it. */
+struct machine {
+    EmulatorState state;
+    PaletteRGBA pal[PALETTE_TYPE_COUNT], sgb_pal[4];
+    __typeof__(rtc) clock;
+    int written;
+};
+
+size_t digamma_binjgb_shot_size(void)
+{
+    return sizeof(struct machine);
+}
+
+void digamma_binjgb_shoot(const Emulator *e, void *to)
+{
+    struct machine *shot = to;
+    shot->state = e->state;
+    memcpy(shot->pal, e->pal, sizeof shot->pal);
+    memcpy(shot->sgb_pal, e->sgb_pal, sizeof shot->sgb_pal);
+    shot->clock = rtc;
+    shot->written = port.written;
+}
+
+void digamma_binjgb_back(Emulator *e, const void *to)
+{
+    const struct machine *shot = to;
+    e->state = shot->state;
+    memcpy(e->pal, shot->pal, sizeof shot->pal);
+    memcpy(e->sgb_pal, shot->sgb_pal, sizeof shot->sgb_pal);
+    rtc = shot->clock;
+    port.written = shot->written;
+}
+
+/* What the machine does until this is off again nobody sees: the picture stays. */
+void digamma_binjgb_rehearse(Emulator *e, int on)
+{
+    static FrameBuffer picture;
+    static SgbFrameBuffer border;
+    memcpy(on ? &picture : &e->frame_buffer, on ? &e->frame_buffer : &picture, sizeof picture);
+    memcpy(on ? &border : &e->sgb_frame_buffer, on ? &e->sgb_frame_buffer : &border, sizeof border);
 }
