@@ -34,7 +34,7 @@ src/art/           The Game Boy Color model and its textures:
                    Changed: rebuilt with fewer polygons, buttons added for the Super Nintendo, the Genesis
                    and the Game Boy Advance, textures repainted for other shell colours.
 
-cable/             The link cable's program, `cable` in the mod's folder: the way over the internet. A part of this mod, GNU GPL version 3.
+crates/cable/      The link cable's program, `cable` in the mod's folder: the way over the internet. A part of this mod, GNU GPL version 3.
                    Built on iroh by n0 (MIT or Apache License 2.0), https://github.com/n0-computer/iroh
                    Everything else in it, with the licence texts: LICENSES-cable.txt
 

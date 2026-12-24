@@ -1,5 +1,5 @@
 /target
-/cable/target
+/crates/cable/target
 __pycache__/
 *.sav
 *.state
