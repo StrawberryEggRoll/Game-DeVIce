@@ -13,7 +13,7 @@ Everything new since 0.5.1:
 - **Fixed: "ERROR 011 SRAM/WRAM mismatch"** in Polished Crystal, after a crash with the Game Boy out or after loading an older save state. Nothing that was saved was lost, but the game didn't start until **Restart game**. Now the save and its state are always written together.
 - **Fixed: the phone stayed up** when you put the Game Boy away right after taking it out.
 
-*0.6.0 was up for a few hours with the same changes, but its music kept breaking off while two games were linked. The two versions can be linked with each other.*
+*0.6.0, from earlier the same day, has the same changes, but its music kept breaking off while two games were linked. The two versions can be linked with each other.*
 
 ## 0.5.1 (2026-12-24)
 
