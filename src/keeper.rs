@@ -42,7 +42,7 @@ impl Keeper {
         let last = std::fs::read_to_string(self.data.join("last")).map(|s| s.trim().to_owned()).unwrap_or_default();
         let known = self.cartridge.as_ref().filter(|c| roms.join(&c.0).is_file()).map(|c| c.0.clone());
         if known.as_ref() != Some(&last) || known.is_none() {
-            let found = |n: String| Rom::read(&roms.join(&n)).map(|r| (n, Arc::new(r)));
+            let found = |n: String| app::valid_cartridge(&n).then(|| Rom::read(&roms.join(&n))).flatten().map(|r| (n, Arc::new(r)));
             if let Some(c) = found(last) {
                 self.cartridge = Some(c);
             } else if known.is_none() {
@@ -177,6 +177,11 @@ struct Tm {
 }
 
 unsafe extern "C" {
+    #[cfg(windows)]
+    fn _localtime64_s(out: *mut Tm, time: *const i64) -> i32;
+    #[cfg(windows)]
+    fn _mkgmtime64(out: *mut Tm) -> i64;
+    #[cfg(not(windows))]
     fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
 }
 
@@ -185,7 +190,14 @@ pub fn now() -> Now {
     // SAFETY: the C library's own struct (glibc, 64 bit), filled by it.
     let t = unsafe {
         let mut t: Tm = std::mem::zeroed();
+        #[cfg(not(windows))]
         localtime_r(&secs, &mut t);
+        #[cfg(windows)]
+        if _localtime64_s(&mut t, &secs) == 0 {
+            // The UCRT struct tm ends at isdst. Treat local fields as UTC on a copy.
+            let mut local = std::ptr::read(&t);
+            t.gmtoff = _mkgmtime64(&mut local) - secs;
+        }
         t
     };
     Now {

@@ -92,12 +92,14 @@ pub struct Started {
 /// Safe handle over [`ProgramsApi`].
 #[derive(Clone, Copy)]
 pub struct Programs<'a> {
+    #[cfg_attr(windows,allow(dead_code))]
     pub(crate) api: &'a ProgramsApi,
 }
 
 impl Programs<'_> {
     /// Starts `argv[0]` with the rest as its arguments, `input` as its input or nothing, `extra`
     /// outputs past its errors, and the network if `network`.
+    #[cfg(unix)]
     pub fn start(
         &self,
         argv: &[&str],

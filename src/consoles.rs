@@ -136,7 +136,7 @@ impl Setting {
         }
     }
 
-    fn parse(&self, text: &str) -> Option<f64> {
+    pub(crate) fn parse(&self, text: &str) -> Option<f64> {
         match &self.kind {
             Kind::Choice(names) => names.iter().position(|n| *n == text).map(|i| i as f64),
             Kind::Slider { .. } => text.parse().ok().filter(|v: &f64| v.is_finite()).map(|v| self.near(v)),
@@ -171,9 +171,9 @@ impl Values {
     }
 
     /// Writes the consoles' own values down if they have changed.
-    pub fn keep(&mut self) {
-        if !std::mem::take(&mut self.changed) {
-            return;
+    pub fn keep(&mut self) -> bool {
+        if !self.changed {
+            return true;
         }
         let mut text = String::new();
         for (console, own) in Console::ALL.iter().zip(&self.own) {
@@ -183,7 +183,14 @@ impl Values {
                 }
             }
         }
-        let _ = std::fs::write(&self.file, text);
+        // A failed write must not discard the previous profile or mark a
+        // pending change as saved. The settings panel will report the error.
+        let tmp = self.file.with_added_extension("tmp");
+        let saved = std::fs::write(&tmp, text)
+            .and_then(|_| std::fs::rename(tmp, &self.file))
+            .is_ok();
+        self.changed = !saved;
+        saved
     }
 
     pub fn set_main(&mut self, i: usize, v: f64) {

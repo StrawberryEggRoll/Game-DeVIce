@@ -20,6 +20,8 @@ pub struct App {
     pub data: PathBuf,
     /// The handheld is out (or coming out).
     pub out: bool,
+    #[cfg(windows)]
+    pub settings: Option<crate::windows::settings::Panel>,
     pub from_pause: bool,
     pub since: Instant,
     pub screen: Screen,
@@ -29,6 +31,15 @@ pub struct App {
     pub system: Option<emu::System>,
     pub console: Option<Console>,
     pub notice: Option<(String, Instant)>,
+}
+
+/// Names in the last-cartridge file must have the same form as scanner results.
+pub fn valid_cartridge(name: &str) -> bool {
+    let (dir, file) = name.split_once('/').map_or((None, name), |(d, n)| (Some(d), n));
+    dir.is_none_or(|d| FOLDERS.contains(&d))
+        && !file.contains('/')
+        && (!cfg!(windows) || !file.contains(['\\', ':']))
+        && emu::system_of(file).is_some()
 }
 
 /// Every cartridge in the folders, by name.
@@ -63,6 +74,8 @@ impl App {
         let mut app = Self {
             data,
             out: false,
+            #[cfg(windows)]
+            settings: None,
             from_pause: false,
             since: Instant::now(),
             screen: Screen::Library,
@@ -103,7 +116,8 @@ impl App {
     }
 
     fn last(&self) -> Option<String> {
-        std::fs::read_to_string(self.data.join("last")).ok().map(|s| s.trim().to_owned())
+        std::fs::read_to_string(self.data.join("last")).ok()
+            .map(|s| s.trim().to_owned()).filter(|s| valid_cartridge(s))
     }
 
     /// Takes the handheld out. Quick Resume: straight back into the last game.
@@ -212,6 +226,31 @@ mod tests {
     fn names_lose_folder_extension_and_tags() {
         assert_eq!(pretty("GBC/Some Game (USA) (Rev 1).gbc"), "Some Game");
         assert_eq!(pretty("demo.gb"), "demo");
+    }
+
+    #[test]
+    fn cartridge_names_follow_the_host_path_rules() {
+        assert!(valid_cartridge("GBC/Example.gbc"));
+        for name in ["../test.gb", "/test.gb", "GB/../test.gb", "other/test.gb"] {
+            assert!(!valid_cartridge(name));
+        }
+        for name in ["GBC/Title: Part 2.gbc", r"GBC/Title\Part 2.gbc"] {
+            assert_eq!(valid_cartridge(name), !cfg!(windows));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_scanned_names_work_for_quick_resume() {
+        let data = std::env::temp_dir().join(format!("game-device-unix-names-{}", std::process::id()));
+        let app = App::new(data.clone());
+        let name = r"GBC/Title: Chapter\2.gbc";
+        std::fs::write(data.join("roms").join(name), "").unwrap();
+        std::fs::write(data.join("last"), name).unwrap();
+        assert_eq!(scan(&data.join("roms")), [name]);
+        assert_eq!(app.last().as_deref(), Some(name));
+        assert!(App::new(data.clone()).system.is_some());
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[test]

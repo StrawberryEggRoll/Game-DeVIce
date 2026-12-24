@@ -5,7 +5,17 @@
 use std::ops::Range;
 use std::thread::JoinHandle;
 
+#[cfg(not(windows))]
 use pengvin_mod::overlay::{MeshVertex, Overlay};
+
+#[cfg(windows)]
+#[path = "windows_render.rs"]
+mod windows_render;
+#[cfg(windows)]
+pub use windows_render::Handheld;
+#[cfg(windows)]
+#[path = "windows/buttons.rs"]
+pub(crate) mod buttons;
 
 use crate::app::App;
 use crate::body::{self, Mesh, Pad};
@@ -46,7 +56,7 @@ fn soft(a: f32, b: f32, x: f32) -> f32 {
 }
 
 /// The four texels around a spot of a picture with `N` bytes each, 0 to 1.
-fn texel<const N: usize>(t: &[u8], (w, h): (usize, usize), [u, v]: [f32; 2]) -> [f32; N] {
+pub(crate) fn texel<const N: usize>(t: &[u8], (w, h): (usize, usize), [u, v]: [f32; 2]) -> [f32; N] {
     let (x, y) = ((u * w as f32 - 0.5).clamp(0.0, w as f32 - 1.0), (v * h as f32 - 0.5).clamp(0.0, h as f32 - 1.0));
     let (i, j) = ((x as usize).min(w - 2), (y as usize).min(h - 2));
     let (fx, fy) = (x - i as f32, y - j as f32);
@@ -73,6 +83,10 @@ impl View {
 
     /// Where a place on the model is: the pixel, and how much nearer than `FAR` it looks.
     fn spot(&self, [x, y, z]: V) -> V {
+        // The Windows HUD and fallback phone image use a front projection.
+        if cfg!(windows) {
+            return [self.w as f32 / 2.0 + x * self.scale, self.h as f32 / 2.0 - z * self.scale, 1.0 - y];
+        }
         let (s, c) = LEAN.sin_cos();
         let (y, z) = (y * c + z * s, z * c - y * s);
         let k = FAR / (FAR + y);
@@ -100,6 +114,8 @@ struct Look {
 struct Scene {
     view: View,
     pad: Pad,
+    #[cfg(windows)]
+    attached: bool,
     mesh: Mesh,
     /// Per vertex: its place on the picture, and how far down its button is (0 to 1).
     spots: Vec<(V, f32)>,
@@ -112,7 +128,12 @@ type Hit = (f32, u32, f32, f32);
 
 impl Scene {
     fn new(Look { view, shell, pad }: Look) -> Self {
-        let mut scene = Self { view, pad, mesh: Mesh::default(), spots: Vec::new(), shell: art::body(shell).rgba, lens: glass::lens() };
+        let mut scene = Self {
+            view, pad,
+            #[cfg(windows)]
+            attached: false,
+            mesh: Mesh::default(), spots: Vec::new(), shell: art::body(shell).rgba, lens: glass::lens()
+        };
         scene.press(0);
         scene
     }
@@ -121,30 +142,37 @@ impl Scene {
     fn press(&mut self, keys: u16) {
         self.mesh = body::build(0, self.pad);
         self.spots.clear();
-        let controls = controls(self.pad);
-        for v in &mut self.mesh.v {
-            let mut down = 0.0;
-            for (i, (bits, at, half)) in controls.iter().enumerate() {
-                let off = [v.p[0] - at[0], v.p[2] - at[1]];
-                if keys & bits == 0 || v.p[1] >= 0.0 || off[0].abs() > half[0] * 1.05 || off[1].abs() > half[1] * 1.05 {
-                    continue;
-                }
-                if i > 0 {
-                    down = 1.0;
-                    v.p[1] += DEEP[usize::from(i < 3)];
-                    continue;
-                }
-                let way = |more: u16, less: u16| f32::from(i8::from(keys & more != 0) - i8::from(keys & less != 0));
-                let tilt = [way(emu::RIGHT, emu::LEFT) / half[0], way(emu::UP, emu::DOWN) / half[1]];
-                down = tilt[0] * off[0] + tilt[1] * off[1];
-                v.p[1] += DEEP[2] * down;
-                let n = v.n;
-                v.n = unit([n[0] - DEEP[2] * tilt[0] * n[1], n[1], n[2] - DEEP[2] * tilt[1] * n[1]]);
-            }
-            self.spots.push((self.view.spot(v.p), down));
-        }
+        pose(&mut self.mesh, self.pad, keys, |p, down| self.spots.push((self.view.spot(p), down)));
     }
+}
 
+/// Apply the same key travel and D-pad tilt to the in-hand and preview meshes.
+pub(crate) fn pose(mesh: &mut Mesh, pad: Pad, keys: u16, mut record: impl FnMut(V, f32)) {
+    let controls = controls(pad);
+    for v in &mut mesh.v {
+        let mut down = 0.0;
+        for (i, (bits, at, half)) in controls.iter().enumerate() {
+            let off = [v.p[0] - at[0], v.p[2] - at[1]];
+            if keys & bits == 0 || v.p[1] >= 0.0 || off[0].abs() > half[0] * 1.05 || off[1].abs() > half[1] * 1.05 {
+                continue;
+            }
+            if i > 0 {
+                down = 1.0;
+                v.p[1] += DEEP[usize::from(i < 3)];
+                continue;
+            }
+            let way = |more: u16, less: u16| f32::from(i8::from(keys & more != 0) - i8::from(keys & less != 0));
+            let tilt = [way(emu::RIGHT, emu::LEFT) / half[0], way(emu::UP, emu::DOWN) / half[1]];
+            down = tilt[0] * off[0] + tilt[1] * off[1];
+            v.p[1] += DEEP[2] * down;
+            let n = v.n;
+            v.n = unit([n[0] - DEEP[2] * tilt[0] * n[1], n[1], n[2] - DEEP[2] * tilt[1] * n[1]]);
+        }
+        record(v.p, down);
+    }
+}
+
+impl Scene {
     /// The colours of a part of the picture, each with its alpha.
     fn paint(&self, [left, top, w, h]: [usize; 4]) -> Vec<u8> {
         let mut near: Vec<Hit> = vec![(0.0, 0, 0.0, 0.0); w * h * FINE * FINE];
@@ -179,7 +207,10 @@ impl Scene {
     fn colour(&self, (near, t, k1, k2): Hit) -> V {
         let i = self.mesh.t[t as usize].map(|i| i as usize);
         // Shares on the model itself, not on the picture.
-        let share = [(1.0 - k1 - k2) * self.spots[i[0]].0[2], k1 * self.spots[i[1]].0[2], k2 * self.spots[i[2]].0[2]].map(|k| k / near);
+        let mut share = [1.0 - k1 - k2, k1, k2];
+        if !cfg!(windows) {
+            share = std::array::from_fn(|a| share[a] * self.spots[i[a]].0[2] / near);
+        }
         let v = i.map(|i| &self.mesh.v[i]);
         let blend = |f: &dyn Fn(usize) -> f32| (0..3).map(|k| f(k) * share[k]).sum::<f32>();
         let of = |f: &dyn Fn(usize) -> V| -> V { std::array::from_fn(|a| blend(&|k| f(k)[a])) };
@@ -235,6 +266,16 @@ impl Scene {
         let (mx, mz) = (mirror[0] / -mirror[1].min(-0.1), mirror[2] / -mirror[1].min(-0.1));
         let window = soft(0.10, 0.34, mz - mx * 0.8) * glassy * 0.045;
         let sheen = (1.0 - dot(n, eye).max(0.0)).powi(4) * 0.25 * (1.0 - rough);
+        #[cfg(windows)]
+        if self.attached && p[1] < -0.00015 {
+            // The in-world glass attenuates small dark details. A soft
+            // reflection from above the left hand picks out the embossed
+            // letters and arrows using the model's original normal map.
+            let facing = (-n[1]).max(0.);
+            let slope = 0.8 * n[2] - 0.6 * n[0];
+            let reflection = (0.027 + 0.25 * slope).clamp(0., 0.18) * facing;
+            return out.map(|v| 1.65 * v + reflection + sheen);
+        }
         out.map(|v| v + window + sheen)
     }
 }
@@ -328,7 +369,9 @@ impl Picture {
             let parts: Vec<_> = (0..h).step_by(step).map(|y| s.spawn(move || scene.paint([0, y, w, step.min(h - y)]))).collect();
             parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect::<Vec<u8>>()
         });
-        shadow(&mut rgba, w, h);
+        if !cfg!(windows) {
+            shadow(&mut rgba, w, h);
+        }
         let (mut spots, controls) = (Vec::new(), controls(look.pad));
         for (i, &(bits, at, half)) in controls.iter().enumerate() {
             let part = view.part(at, half);
@@ -345,7 +388,7 @@ impl Picture {
 }
 
 /// The pad can't go both ways at once.
-fn steady(mut keys: u16) -> u16 {
+pub(crate) fn steady(mut keys: u16) -> u16 {
     for both in [emu::UP | emu::DOWN, emu::LEFT | emu::RIGHT] {
         if keys & both == both {
             keys &= !both;
@@ -354,6 +397,7 @@ fn steady(mut keys: u16) -> u16 {
     keys
 }
 
+#[cfg(not(windows))]
 #[derive(Default)]
 pub struct Handheld {
     picture: Option<Picture>,
@@ -368,6 +412,7 @@ pub struct Handheld {
     small_as: (usize, usize, u32),
 }
 
+#[cfg(not(windows))]
 impl Handheld {
     /// Has the picture for a screen this high ready; false while it is being painted and there is no older one to
     /// show meanwhile.

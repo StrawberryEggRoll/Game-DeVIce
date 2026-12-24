@@ -14,6 +14,20 @@ pub const W: f32 = 0.0789;
 pub const L: f32 = 0.1335;
 pub const T: f32 = 0.022;
 
+// Keep the rectangular screen inside the shell, including the two slopes
+// on the coarsest LOD. The actual curved mesh supplies the entire outline.
+#[cfg(windows)]
+pub const PLATE_LEFT: f32 = -0.03675;
+#[cfg(windows)]
+pub const PLATE_RIGHT: f32 = -PLATE_LEFT;
+#[cfg(windows)]
+pub const PLATE_TOP: f32 = 0.0642;
+#[cfg(windows)]
+pub const PLATE_BOTTOM: f32 = -0.0561;
+// Depth of the attached display above the body.
+#[cfg(windows)]
+pub const PLATE_OUT: f32 = 0.0026;
+
 /// The front on the texture: the whole height, square texels. Then the back, then the side (its height is
 /// the depth), then the plain patches. `art/bake.py` paints the same places.
 pub const FRONT_U: f32 = W / L;
@@ -448,6 +462,17 @@ impl Mesh {
 
 /// The handheld at level of detail 0 (close up), 1 or 2, with these buttons. What all have in common comes first.
 pub fn build(lod: usize, pad: Pad) -> Mesh {
+    assemble(lod, pad, true).0
+}
+
+/// Windows projects the textured front controls onto the attached face.
+/// Leave the untextured duplicate out of the donor mesh at every LOD.
+pub fn in_hand(lod: usize, pad: Pad) -> (Mesh, usize) {
+    assemble(lod, pad, !cfg!(windows))
+}
+
+/// The shell vertices come first, then the controls and cartridge.
+fn assemble(lod: usize, pad: Pad, front_keys: bool) -> (Mesh, usize) {
     let lod = lod.min(2);
     let mut m = Mesh::default();
     let outline = shell_outline(lod);
@@ -479,7 +504,8 @@ pub fn build(lod: usize, pad: Pad) -> Mesh {
     let mut behind = ids[ids.len() - 1].clone();
     behind.reverse();
     m.cap(&behind);
-    if lod < 2 {
+    let shell_end = m.v.len();
+    if front_keys && lod < 2 {
         let near = lod == 0;
         m.cross(PAD, PAD_SIZE[0], PAD_SIZE[1], 0.0023, if near { 0.0005 } else { 0.0 });
         for b in &pad.rounds()[..2] {
@@ -489,15 +515,19 @@ pub fn build(lod: usize, pad: Pad) -> Mesh {
             for at in [SELECT, START] {
                 m.stud(at, &rounded(PILL, [PILL[1] * 0.98; 4], 2), 0.0008);
             }
-            // The cartridge's end in the top.
-            let (x, z, y0, y1) = (0.0285, L / 2.0 + 0.0002, T - 0.0105, T - 0.0025);
-            m.face(&[[-x, y0, z], [x, y0, z], [x, y1, z], [-x, y1, z]], |_, _| DARK);
         }
     }
+    if lod == 0 {
+        // The cartridge's end in the top.
+        let (x, z, y0, y1) = (0.0285, L / 2.0 + 0.0002, T - 0.0105, T - 0.0025);
+        m.face(&[[-x, y0, z], [x, y0, z], [x, y1, z], [-x, y1, z]], |_, _| DARK);
+    }
     m.same = m.t.len();
-    for b in pad.rounds().iter().filter(|b| !b.painted) {
-        m.hollow(b);
-        m.button(b, lod);
+    if front_keys {
+        for b in pad.rounds().iter().filter(|b| !b.painted) {
+            m.hollow(b);
+            m.button(b, lod);
+        }
     }
     if pad.shoulders() {
         for side in [-1.0, 1.0] {
@@ -505,7 +535,7 @@ pub fn build(lod: usize, pad: Pad) -> Mesh {
         }
     }
     m.tangents();
-    m
+    (m, shell_end)
 }
 
 /// A normal and tangent as the title packs them: the normal's octahedral map, 10 bits each way; the
@@ -618,6 +648,24 @@ mod tests {
 
     fn all() -> impl Iterator<Item = (usize, Pad)> {
         (0..3).flat_map(|lod| Pad::ALL.map(|pad| (lod, pad)))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_four_screen_corners_fit_inside_every_shell_outline() {
+        for lod in 0..3 {
+            let outline = shell_outline(lod);
+            for x in [PLATE_LEFT, PLATE_RIGHT] {
+                for z in [PLATE_BOTTOM, PLATE_TOP] {
+                    for i in 0..outline.len() {
+                        let [a, b] = outline[i].0;
+                        let [c, d] = outline[(i + 1) % outline.len()].0;
+                        let cross = (c - a) * (z - b) - (d - b) * (x - a);
+                        assert!(cross > 0., "LOD {lod} edge {i}, corner ({x}, {z})");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

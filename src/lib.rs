@@ -22,39 +22,55 @@
 //! click, M or Esc = handheld menu, left stick click or G = next zoom step, right stick up / down or Page Up /
 //! Page Down = zoom, right trigger or Tab = fast forward.
 
+#![cfg_attr(windows, allow(dead_code))]
+
+#[cfg(windows)]
+mod windows;
 mod app;
 mod art;
+#[cfg(not(windows))]
 mod atm;
+#[cfg(not(windows))]
 mod atms;
+#[cfg(not(windows))]
 mod bill;
 mod body;
 mod brought;
 mod center;
 mod clock;
 mod consoles;
+#[cfg(not(windows))]
 mod cover;
 mod emu;
 mod filter;
 mod font;
 mod gfx;
 mod glass;
+#[cfg(not(windows))]
 mod glow;
 mod grip;
+#[cfg(not(windows))]
 mod hand;
 mod icon;
 mod keeper;
 mod keys;
 mod model;
+#[cfg(not(windows))]
 mod moved;
+#[cfg(not(windows))]
 mod page;
 mod pc;
 mod phoneswap;
 mod pk;
 mod screen;
 mod skin;
+#[cfg(not(windows))]
 mod vise;
 mod zoom;
 
+#[cfg(not(windows))]
+mod pengvin {
+use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -1006,3 +1022,4 @@ impl NativeMod for Start {
 }
 
 declare_mod!(Start);
+}

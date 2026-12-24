@@ -21,18 +21,28 @@ pub struct Lcd {
     pub rgba: Vec<u8>,
     /// The picture's dots across and down the whole LCD.
     pub dots: [f32; 2],
+    #[cfg(windows)]
+    settings_revision: Option<u64>,
     drawn: Option<(Screen, usize, u64, usize, bool)>,
 }
 
 impl Default for Lcd {
     fn default() -> Self {
-        Self { rgba: Vec::new(), dots: [DOTS_W as f32, DOTS_H as f32], drawn: None }
+        Self { #[cfg(windows)] settings_revision: None, rgba: Vec::new(), dots: [DOTS_W as f32, DOTS_H as f32], drawn: None }
     }
 }
 
 impl Lcd {
     /// Repaints if anything changed; true when `rgba` is new.
     pub fn compose(&mut self, app: &App) -> bool {
+        #[cfg(windows)]
+        {
+            let revision = app.settings.as_ref().map(|s| s.revision);
+            if revision != self.settings_revision {
+                self.drawn = None;
+                self.settings_revision = revision;
+            }
+        }
         let notice = app.notice.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < 3.0);
         let frame = emu::FRAME.lock().unwrap_or_else(|e| e.into_inner());
         let seq = if app.screen == Screen::Library { 0 } else { frame.seq };
@@ -50,7 +60,7 @@ impl Lcd {
                 self.fill(20, 16, 120, 1, TEXT);
                 if app.roms.is_empty() {
                     let roms = clip(&roms_folder(&app.data), 26);
-                    for (i, t) in ["NO GAMES YET.", "PUT YOUR OWN ROMS IN", "MODS/.PENGVIN/DATA/", &roms, "THEN PRESS A."].iter().enumerate() {
+                    for (i, t) in ["NO GAMES YET.", "PUT YOUR OWN ROMS IN", if cfg!(windows) { "YOUR LAUNCHER FOLDER" } else { "MODS/.PENGVIN/DATA/" }, &roms, "THEN PRESS A."].iter().enumerate() {
                         self.centred(40 + i as i32 * 14, t, TEXT);
                     }
                 }
@@ -74,6 +84,20 @@ impl Lcd {
                     }
                 }
             }
+        }
+        #[cfg(windows)]
+        if let Some(panel) = &app.settings {
+            self.fill(0, 0, DOTS_W, DOTS_H, BACK);
+            self.centred(5, &panel.title, HOT);
+            self.fill(6, 15, 148, 1, TEXT);
+            for (i, row) in panel.lines.iter().enumerate() {
+                let y = 21 + i as i32 * 12;
+                if i == panel.row { self.fill(2, y - 2, 156, 11, [52, 70, 56]); }
+                self.text(5, y, &clip(row, 25), if i == panel.row { HOT } else { TEXT });
+            }
+            self.centred(132, &clip(&panel.footer, 26), HOT);
+        } else if app.screen != Screen::Playing {
+            self.centred(133, "Y / F2  SETTINGS", TEXT);
         }
         if let Some((msg, _)) = notice {
             self.fill(0, DOTS_H - 13, DOTS_W, 13, [0, 0, 0]);
@@ -138,7 +162,9 @@ impl Lcd {
 
 /// The end of the path to the cartridges. PengVIn names a mod's data folder after the mod's own folder.
 fn roms_folder(data: &Path) -> String {
-    format!("{}/roms", data.file_name().unwrap_or_default().to_string_lossy())
+    let name = data.file_name().unwrap_or_default().to_string_lossy();
+    if cfg!(windows) && name=="GameDevice" { return "MODS/GAMEDEVICE/ROMS".into(); }
+    format!("{name}/roms")
 }
 
 fn clip(s: &str, n: usize) -> String {

@@ -1,5 +1,12 @@
 /* gb_core.c with a way to its machine's memory, for the save editor, and to the cartridge's clock; compiled
  * in its place. */
+#ifdef _WIN32
+#include "windows_paths.h"
+/* binjgb uses these Windows header macros as enum constants. */
+#undef FALSE
+#undef TRUE
+#undef ERROR
+#endif
 #include "gb_core.c"
 
 uint8_t *digamma_binjgb_work_ram(Emulator *e, size_t *size);

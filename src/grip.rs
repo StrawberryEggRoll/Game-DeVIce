@@ -14,7 +14,11 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+#[cfg(not(windows))]
 use pengvin_mod::detours::{DetourDesc, HOOK_OK};
+#[cfg(windows)]
+use crate::windows::world::{Host, LogLevel};
+#[cfg(not(windows))]
 use pengvin_mod::{Host, LogLevel};
 
 use crate::body::Pad;
@@ -571,6 +575,7 @@ unsafe extern "win64" fn job(a: usize, b: usize, c: usize, d: usize) -> usize {
     r
 }
 
+#[cfg(not(windows))]
 fn hook(h: &Host) -> Result<(), String> {
     if HOOK.load(Ordering::Acquire) != 0 {
         return Ok(());
@@ -607,6 +612,7 @@ fn hook(h: &Host) -> Result<(), String> {
 }
 
 /// Lets go at once and takes the hook out.
+#[cfg(not(windows))]
 pub fn stop(h: &Host) {
     WANTED.store(false, Ordering::Relaxed);
     SKEL.store(0, Ordering::Release);
@@ -616,6 +622,26 @@ pub fn stop(h: &Host) {
         // SAFETY: our own handle.
         unsafe { (t.remove)(t.ctx, handle) };
     }
+}
+
+#[cfg(windows)]
+fn hook(h: &Host) -> Result<(), String> {
+    if HOOK.load(Ordering::Acquire) != 0 { return Ok(()); }
+    let _ = HOST.set(*h);
+    if read(h, h.title_base() + UPDATE) != Some(UPDATE_BYTES) {
+        return Err("unexpected skeleton update routine".into());
+    }
+    let id = h.install(JOB, &JOB_BYTES, job as *const () as usize, ORIGINAL.as_ptr())?;
+    HOOK.store(id, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn stop(h: &Host) {
+    WANTED.store(false, Ordering::Relaxed);
+    SKEL.store(0, Ordering::Release);
+    let id = HOOK.swap(0, Ordering::AcqRel);
+    if id != 0 && !h.remove(id) { HOOK.store(id, Ordering::Release); }
 }
 
 fn read<const N: usize>(h: &Host, at: usize) -> Option<[u8; N]> {

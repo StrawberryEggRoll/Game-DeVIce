@@ -46,3 +46,15 @@ and names are read from your own cartridge file.
 
 Game Boy, Nintendo and Pokemon are trademarks of their owners. This is an independent project. No cartridges, BIOS files or
 files of the game are included.
+
+Game DeVIce for Windows
+=======================
+
+Bentley734 adapted Game DeVIce 0.5.1 for VODKA and LMB on 2026-12-24.
+The Windows port adds support for VISE, input, audio, save paths and the
+Windows build. It adapts code from Bentley734's BentleyPhone, Keyside
+and Digamma-PC projects and uses the Wikiti model and textures credited
+above. The port is licensed under GNU GPL version 3.
+
+The VISE SDK headers are by letilav0 (MIT, see windows/sdk/LICENSE).
+Bentley734 supplied the Windows installer cover artwork.

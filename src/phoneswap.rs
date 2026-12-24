@@ -1,22 +1,33 @@
 //! Phone -> Game Boy Color: while the handheld is out, the model of the phone in the character's hand is
 //! the Game Boy's (`body`), written over the phone's own in the game's memory, and its screen quad is the
-//! Game Boy's lens. Put away = the original bytes go back.
+//! Game Boy's lens and print. Put away = the original bytes go back.
 //!
 //! How (build 1.0.2.1): the held phone is an object in the pool whose header pointer sits at title +
 //! 0xABBE2E8 (stride 0x110); entity +0x20 archetype (+0x60 = model key), +0x28 handler. Handler +0x8 is the
-//! model, +0x10 of that its geometry: eight parts from +0x290 on, 0x40 bytes each, with the triangles
+//! model, +0x10 of that its geometry: eight parts at +0x290 or six at +0x230, 0x40 bytes each, with the triangles
 //! (meshlets: `body::meshlets`) at +0 and the vertex buffer at +0x28. A vertex buffer: u32 0x4042, stream
 //! table (offset / 2 << 8 | format), box offset f32x3 +0x60, axis mode +0x6C, box step f32x3 +0x70, 8-byte
 //! position words from +0x80 (24/24/16-bit; after Modmee's notes), then the other streams.
 //!
-//! The live picture is a model of its own that hangs on the phone (`ATTACHED_POOL`), a quad in front of the
-//! glass: it becomes the lens. It is only there while the phone is lit.
+//! The lit display is a separate attached model. A stock quad carries the lens.
+//! With the Windows stream installed the display can carry the entire textured
+//! handheld. The handset parts are then hidden while the app is open.
 //!
 //! The model belongs to every phone of its kind, so any other one on screen at that moment changes too.
 
+#[cfg(windows)]
+use crate::windows::world::{Host, LogLevel};
+#[cfg(not(windows))]
 use pengvin_mod::{Host, LogLevel};
 
 use crate::body::{self, Pad};
+
+#[cfg(windows)]
+#[path = "windows/shell.rs"]
+mod shell;
+#[cfg(windows)]
+#[path = "windows/mounted.rs"]
+mod mounted;
 
 const OBJECT_POOL: usize = 0x0ABB_E2E8;
 /// Parts of other objects that move with them, such as the picture on the phone; +0x100 = the whole.
@@ -37,12 +48,16 @@ pub const LENS_H: f32 = 0.0580;
 pub const LENS_TOP: f32 = 0.0053;
 /// The live picture's glow: the name of that number among its material's (hash, then its size and place).
 const GLOW: [u32; 2] = [0x5eeb_ed48, 0x0040_1803];
-/// How far the lens stands out of the face, and how much further its middle is to the right.
+/// How far the surface stands out of the face.
+#[cfg(not(windows))]
 const LENS_OUT: f32 = 0.0004;
+#[cfg(windows)]
+const LENS_OUT: f32 = body::PLATE_OUT;
 pub const LENS_X: f32 = -0.00012;
 
-/// The phone's parts as this build has them: meshlets, triangles, vertex places, and what each becomes.
-const PARTS: [((usize, usize, usize), Part); 8] = [
+/// Meshlets, triangles and vertex places, followed by what the part becomes.
+type Counts = (usize, usize, usize);
+const PARTS: [(Counts, Part); 8] = [
     ((9, 1026, 991), Part::Body(0)),
     ((2, 208, 171), Part::Gone),
     ((1, 2, 4), Part::Glass),
@@ -52,6 +67,49 @@ const PARTS: [((usize, usize, usize), Part); 8] = [
     ((1, 64, 101), Part::Body(2)),
     ((1, 2, 4), Part::Glass),
 ];
+
+struct Layout {
+    offset: usize,
+    parts: &'static [(Counts, Part)],
+    glass: usize,
+    // The vertex count can be lower than the number of meshlet vertex places.
+    vertices: Option<&'static [usize]>,
+}
+
+const EIGHT: Layout = Layout { offset: 0x290, parts: &PARTS, glass: 2, vertices: None };
+
+// This handset combines the shell and trim at each of its three detail levels.
+#[cfg(windows)]
+const SIX: Layout = Layout {
+    offset: 0x230,
+    parts: &[
+        ((20, 2240, 2385), Part::Body(0)),
+        ((1, 92, 81), Part::Glass),
+        ((12, 1192, 1518), Part::Body(1)),
+        ((1, 52, 44), Part::Glass),
+        ((7, 521, 791), Part::Body(2)),
+        ((1, 42, 36), Part::Glass),
+    ],
+    glass: 1,
+    vertices: Some(&[2326, 81, 1492, 44, 782, 36]),
+};
+
+impl Layout {
+    fn at(&self, geometry: usize, i: usize) -> usize {
+        geometry + self.offset + i * 0x40
+    }
+
+    fn check_part(&self, h: &Host, geometry: usize, i: usize) -> Result<usize, String> {
+        let at = self.at(geometry, i);
+        let c = rd(h, at + 8).ok_or_else(|| format!("cannot read part {i}"))?;
+        let have = (c & 0xffff, c >> 16 & 0xffff, c >> 40);
+        let expected = self.parts[i].0;
+        if have != expected {
+            return Err(format!("part {i} at +{:#x} expected {expected:?}, saw {have:?}", at - geometry));
+        }
+        Ok(at)
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Part {
@@ -69,6 +127,78 @@ struct Patch {
     at: usize,
     orig: Vec<u8>,
     ours: Vec<u8>,
+    #[cfg(windows)]
+    geometry: Option<Geometry>,
+}
+
+// A streamed vertex or meshlet buffer. The GPU value is an identity token
+// only. All reads and writes are through the verified system allocation.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq)]
+struct Geometry {
+    header: usize,
+    gpu: usize,
+    layout: usize,
+}
+
+#[cfg(windows)]
+impl Geometry {
+    fn read(h: &Host, header: usize, at: usize, len: usize) -> Option<Self> {
+        if !ptr_ok(header) || rd(h, header + 0x18)? != at || !ptr_ok(at) {
+            return None;
+        }
+        let layout = rd(h, header + 8)?;
+        let capacity = (layout & 0xffff_ffff) * ((layout >> 32) & 0xfff);
+        let bind = layout >> 48;
+        let gpu = rd(h, header + 0x38)?;
+        if len == 0 || len > capacity || capacity > 16 * 1024 * 1024 || bind & 4 != 0 || !ptr_ok(gpu) {
+            return None;
+        }
+        Some(Self { header, gpu, layout })
+    }
+}
+
+impl Patch {
+    fn new(at: usize, orig: Vec<u8>, ours: Vec<u8>) -> Self {
+        Self { at, orig, ours, #[cfg(windows)] geometry: None }
+    }
+
+    #[cfg(windows)]
+    fn attach(&mut self, h: &Host, header: usize) -> Result<(), String> {
+        let len = self.ours.len();
+        let geometry = Geometry::read(h, header, self.at, len)
+            .ok_or("unrecognized geometry allocation")?;
+        if geometry.gpu != self.at && !h.sync_geometry(self.at, len, false) {
+            return Err("launcher or streamed buffer is not supported for GPU uploads".into());
+        }
+        self.geometry = Some(geometry);
+        Ok(())
+    }
+
+    // Compare before every edit, including rollback, so a newly streamed
+    // object at the same address cannot inherit another object's vertices.
+    fn replace(&self, h: &Host, before: &[u8], after: &[u8]) -> bool {
+        if before.len() != after.len() || before.len() != self.orig.len() { return false; }
+        #[cfg(windows)]
+        if let Some(geom) = self.geometry {
+            if Geometry::read(h, geom.header, self.at, after.len()) != Some(geom) { return false; }
+        }
+        let mut now = vec![0; before.len()];
+        if !h.memory().read(self.at, &mut now) || now != before { return false; }
+        // SAFETY: the caller checked the layout, stream identity and old bytes.
+        if !unsafe { h.memory().write(self.at, after) } { return false; }
+        #[cfg(windows)]
+        if self.geometry.is_some_and(|geom| geom.gpu != self.at) &&
+            !h.sync_geometry(self.at, after.len(), true) {
+            // Keep the original CPU bytes on a failed restore. Otherwise undo
+            // only this attempted edit, leaving the previous patch restorable.
+            if after != self.orig && h.read(self.at, &mut now) && now == after {
+                unsafe { h.write(self.at, before); }
+            }
+            return false;
+        }
+        true
+    }
 }
 
 /// One level of the body among the patches: which one holds its triangles (its vertices come next), and the
@@ -102,6 +232,13 @@ pub struct Swap {
     levels: Vec<Level>,
     face: [f32; 3],
     pad: Pad,
+    #[cfg(windows)]
+    pub shell: u32,
+    #[cfg(windows)]
+    finish: Option<shell::Finish>,
+    #[cfg(windows)]
+    model: Option<mounted::Model>,
+    tint: u32,
     pub tries: u32,
     /// The held phone's entity.
     pub phone: Option<usize>,
@@ -145,23 +282,28 @@ fn pool(h: &Host, at: usize, stride: usize) -> Option<(usize, Vec<bool>)> {
     ok.then(|| (storage, b.as_chunks::<4>().0.iter().map(|s| u32::from_le_bytes(*s) & mask == mask).collect()))
 }
 
-/// The live picture that hangs on `phone`, a model of one quad: its vertex buffer and its geometry.
-fn picture_of(h: &Host, phone: usize) -> Option<(usize, usize)> {
+/// The live picture attached to `phone`, either the stock quad or the expanded display.
+fn picture_of(h: &Host, phone: usize) -> Result<(usize, usize), &'static str> {
     const STRIDE: usize = 0x130;
     let next = |a: usize| rd(h, a).filter(|v| ptr_ok(*v));
-    let (storage, used) = pool(h, ATTACHED_POOL, STRIDE)?;
-    let mut all = vec![0u8; STRIDE * used.len()];
-    if !h.memory().read(storage, &mut all) {
-        return None;
-    }
-    let of = |i: usize, o: usize| usize::from_le_bytes(all[i * STRIDE + o..][..8].try_into().unwrap());
-    (0..used.len()).filter(|i| used[*i] && of(*i, 0x100) == phone && ptr_ok(of(*i, 0x28))).find_map(|i| {
-        let geometry = next(next(of(i, 0x28) + 8)? + 0x10)?;
+    let (storage, used) = pool(h, ATTACHED_POOL, STRIDE).ok_or("attached screen pool unavailable")?;
+    // Unused rows may be unmapped even while the screen is live.
+    let mut missing = "no screen attached to this handset";
+    (0..used.len()).filter(|i| used[*i]).find_map(|i| {
+        let row = storage + i * STRIDE;
+        if rd(h, row + 0x100) != Some(phone) { return None; }
+        missing = "attached object has no readable screen quad";
+        let geometry = next(next(next(row + 0x28)? + 8)? + 0x10)?;
         let part = geometry + 0xE0;
         let c = rd(h, part + 8)?;
-        ((c & 0xffff, c >> 16 & 0xffff, c >> 40) == (1, 2, 4)).then_some(())?;
+        let counts = (c & 0xffff, c >> 16 & 0xffff, c >> 40);
+        #[cfg(windows)]
+        let supported = counts == (1, 2, 4) || counts == mounted::COUNTS;
+        #[cfg(not(windows))]
+        let supported = counts == (1, 2, 4);
+        supported.then_some(())?;
         Some((next(next(part + 0x28)? + 0x18)?, geometry))
-    })
+    }).ok_or(missing)
 }
 
 /// Where the live picture's glow stands: geometry +0x48 leads to the material's numbers, which begin after
@@ -207,6 +349,22 @@ pub fn find_entity(h: &Host, handle: (u64, u64), key: u64) -> Option<usize> {
     let mut b = [0u8; 16];
     if base == 0 || !h.memory().read(base + ENTITY_TO_GUID, &mut b) || b != ENTITY_TO_GUID_BYTES {
         return None;
+    }
+    #[cfg(windows)]
+    {
+        // The 1.0.2.1 VISE menu resolves the aligned two-slot GUID this way.
+        // Require the reverse lookup and the model to agree before using it.
+        #[repr(align(16))]
+        struct Aligned([u64; 2]);
+        let guid = Aligned([handle.0, handle.1]);
+        let ptr = guid.0.as_ptr() as u64;
+        if let Ok(entity) = unsafe { h.call_win64(base + 0x0043_72D0, &[ptr]) } {
+            let e = entity as usize;
+            if ptr_ok(e) && let Some(arch) = rd(h, e + 0x20).filter(|a| ptr_ok(*a))
+                && rd(h, arch + 0x60) == Some(key as usize) && guid_of(h, base, e) == Some(handle) {
+                return Some(e);
+            }
+        }
     }
     let (storage, used) = pool(h, OBJECT_POOL, 0x110)?;
     for (i, _) in used.iter().enumerate().filter(|u| *u.1) {
@@ -318,6 +476,7 @@ fn buffer(h: &Host, at: usize) -> Option<(usize, Vec<u8>)> {
         .filter(|v| *v != 0 && (v >> 8) * 2 > 0x80)
         .map(|v| (v >> 8) as usize * 2 + 4 * n)
         .max()?;
+    if end > 256*1024 || end < 0x80 + n*8 { return None; }
     let mut raw = vec![0u8; end];
     h.memory().read(at, &mut raw).then_some((n, raw))
 }
@@ -334,9 +493,12 @@ fn place(raw: &mut [u8], pts: &[[f32; 3]], also: &[[f32; 3]]) {
 
 /// The Game Boy at level `lod` with these buttons in place of the phone's own vertices `raw` and triangles `old`:
 /// the triangles without the console's own buttons, with them, and the vertices.
-fn body_for(raw: &[u8], old: &[u8], Level { lod, counts, .. }: Level, pad: Pad, face: [f32; 3]) -> Result<[Vec<u8>; 3], String> {
+fn body_for(raw: &[u8], old: &[u8], Level { lod, counts, .. }: Level, pad: Pad, face: [f32; 3], tint: u32) -> Result<[Vec<u8>; 3], String> {
     let n = vb_count(&raw[..0x80]).ok_or("unknown vertex buffer")?;
-    let mut mesh = body::build(lod, pad);
+    // Even the smallest six-part body has room for the original curved
+    // silhouette. Keep the eight-part handset's tighter per-LOD budgets.
+    let detail = if cfg!(windows) && counts != PARTS[lod * 3].0 { 0 } else { lod };
+    let (mut mesh, shell_end) = body::in_hand(detail, pad);
     if mesh.v.len() > n {
         return Err(format!("{} vertices don't fit in {n}", mesh.v.len()));
     }
@@ -344,14 +506,27 @@ fn body_for(raw: &[u8], old: &[u8], Level { lod, counts, .. }: Level, pad: Pad, 
     let at = |k: usize| mesh.v[if k < mesh.v.len() { k } else { 0 }];
     let mut ours = raw.to_vec();
     // The same box with every console's buttons, so that the shell's numbers stay the same.
-    let all: Vec<[f32; 3]> = Pad::ALL.iter().flat_map(|p| body::build(lod, *p).v).map(|v| put(v.p)).collect();
+    let all: Vec<[f32; 3]> = Pad::ALL.iter().flat_map(|p| body::in_hand(detail, *p).0.v).map(|v| put(v.p)).collect();
     place(&mut ours, &(0..n).map(|k| put(at(k).p)).collect::<Vec<_>>(), &all);
+    // The VISE donor material still uses the phone atlas. The old Game Boy
+    // UVs stretched its camera and case print across the entire front. Use
+    // one point per material. The six-part case uses a normal and material
+    // mask. The eight-part model has a white tintable swatch and dark trim.
+    let uv = |k: usize| {
+        if !cfg!(windows) { return body::pack_uv(at(k).uv); }
+        let (plastic, keys) = if counts == PARTS[lod * 3].0 {
+            ([0.64160156, 0.04003906], [0.09863281, 0.15332031])
+        } else {
+            ([0.33251953, 0.12158203], [0.031, 0.171])
+        };
+        body::pack_uv(if k < shell_end { plastic } else { keys })
+    };
     // Colour, normal, the two texture spots.
     for (s, kind, value) in [
-        (1, 0x26, &(|_| u32::MAX) as &dyn Fn(usize) -> u32),
+        (1, 0x26, &(|k| if k < shell_end { tint } else { u32::MAX }) as &dyn Fn(usize) -> u32),
         (2, 0x21, &|k| body::pack_frame(at(k).n, at(k).t)),
-        (3, 0x28, &|k| body::pack_uv(at(k).uv)),
-        (4, 0x28, &|k| body::pack_uv(at(k).uv)),
+        (3, 0x28, &uv),
+        (4, 0x28, &uv),
     ] {
         let r = stream(raw, n, s, kind).ok_or_else(|| format!("stream {s} isn't what it was"))?;
         for (k, b) in ours[r].chunks_exact_mut(4).enumerate() {
@@ -415,25 +590,70 @@ impl Colour {
 }
 
 impl Swap {
+    fn layout(&self, _h: &Host) -> &'static Layout {
+        #[cfg(windows)]
+        if let Some(arch) = self.phone.and_then(|e| rd(_h, e + 0x20)).filter(|a| ptr_ok(*a))
+            && rd(_h, arch + 0x60) == Some(0xf16c_7bad_368c_5ade) {
+            return &SIX;
+        }
+        &EIGHT
+    }
+
+    // Identify a separate GPU copy before drawing. The individual streams
+    // and their upload support are preflighted together in apply().
+    #[cfg(windows)]
+    pub fn shared_buffers(&self, h: &Host, handler: usize) -> Result<bool, String> {
+        let next = |a| rd(h, a).filter(|v| ptr_ok(*v));
+        let geometry = next(handler + 8).and_then(|root| next(root + 0x10))
+            .ok_or("handset geometry unavailable")?;
+        let direct = |slot: usize| {
+            let header = next(slot)?;
+            Some(next(header + 0x18)? == next(header + 0x38)?)
+        };
+        let layout = self.layout(h);
+        let mut shared = true;
+        for (i, &(_, part)) in layout.parts.iter().enumerate() {
+            let at = layout.check_part(h, geometry, i)?;
+            if matches!(part, Part::Body(_)) {
+                shared &= direct(at).ok_or_else(|| format!("part {i} missing meshlet allocation"))?;
+            }
+            shared &= direct(at + 0x28).ok_or_else(|| format!("part {i} missing vertex allocation"))?;
+        }
+        let (_, screen) = picture_of(h, self.phone.ok_or("handset missing")?)?;
+        shared &= direct(screen + 0xE0 + 0x28).ok_or("missing screen allocation")?;
+        if rd(h, screen + 0xE0 + 8).is_some_and(|c| (c & 0xffff) == mounted::COUNTS.0) {
+            shared &= direct(screen + 0xE0).ok_or("missing screen triangles")?;
+        }
+        Ok(shared)
+    }
+
     /// Makes the live picture on `phone` the lens, once it is there.
     pub fn light(&mut self, h: &Host, phone: usize) {
         let Some(lens) = self.lens else { return };
-        let Some((vertices, geometry)) = picture_of(h, phone) else { return };
+        let Ok((vertices, geometry)) = picture_of(h, phone) else { return };
         let Some((4, raw)) = buffer(h, vertices) else { return };
         let mut ours = raw.clone();
         if !place_corners(&mut ours, lens) {
             return;
         }
-        // SAFETY: the picture's own vertex buffer, whose layout was checked.
-        let ok = unsafe { h.memory().write(vertices, &ours) };
-        self.patches.push(Patch { at: vertices, orig: raw, ours });
+        let patch = Patch::new(vertices, raw, ours);
+        #[cfg(windows)]
+        let patch = {
+            let mut patch = patch;
+            let Some(header) = rd(h, geometry + 0xE0 + 0x28) else { return };
+            if patch.attach(h, header).is_err() { return; }
+            patch
+        };
+        let ok = patch.replace(h, &patch.orig, &patch.ours);
+        if !ok { return; }
+        self.patches.push(patch);
         self.lens = None;
         let glow = glow_of(h, geometry);
         h.log(LogLevel::Info, &format!("model swap: the live picture is the lens ({ok}), its glow {}", if glow.is_some() { "found" } else { "unknown" }));
         if let Some(at) = glow {
             let own = 1f32.to_le_bytes().to_vec();
             self.glow = Some(self.patches.len());
-            self.patches.push(Patch { at, ours: own.clone(), orig: own });
+            self.patches.push(Patch::new(at, own.clone(), own));
         }
     }
 
@@ -445,22 +665,63 @@ impl Swap {
         if let Some(p) = self.glow.and_then(|i| self.patches.get_mut(i)) {
             let want = glow.to_le_bytes();
             // SAFETY: the number `glow_of` found by its name in the live picture's material.
-            if p.ours != want && unsafe { h.memory().write(p.at, &want) } {
+            if p.ours != want && r32(h, p.at).is_some_and(|v| v.to_le_bytes() == p.ours.as_slice()) && unsafe { h.memory().write(p.at, &want) } {
                 p.ours = want.to_vec();
             }
         }
+    }
+
+    #[cfg(windows)]
+    pub fn lit(&self) -> bool { self.active() && self.lens.is_none() }
+
+    #[cfg(windows)]
+    pub fn full_model(&self) -> bool { self.model.is_some() }
+
+    /// Only compensate for display gain we actually managed to write.
+    #[cfg(windows)]
+    pub fn applied_glow(&self) -> f32 {
+        self.glow.and_then(|i| self.patches.get(i))
+            .and_then(|p| p.ours.as_slice().try_into().ok())
+            .map_or(1., f32::from_le_bytes)
     }
 
     pub fn active(&self) -> bool {
         !self.patches.is_empty()
     }
 
-    /// Gives it another console's buttons while it is out.
+    // Tint all shell vertices, including the sides and rear, on materials
+    // that support vertex colour. PengVIn supplies its own coloured texture.
+    fn shell_tint(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            let [r, g, b] = crate::art::colour(self.shell);
+            u32::from_le_bytes([r, g, b, 255])
+        }
+        #[cfg(not(windows))]
+        { u32::MAX }
+    }
+
+    /// Updates the controls or the shell colour while the handheld is out.
     pub fn fit(&mut self, h: &Host, pad: Pad) {
-        if !self.active() || self.pad == pad {
+        #[cfg(windows)]
+        if let Some(m) = &mut self.model {
+            m.update(h, pad, &mut self.patches);
             return;
         }
+        let tint = self.shell_tint();
+        // Front key layouts change in the textured print on Windows. Only
+        // the rear shoulder buttons require a different set of triangles.
+        let same_shape = self.pad == pad || (cfg!(windows) && self.pad.shoulders() == pad.shoulders());
+        if !self.active() || (same_shape && self.tint == tint) {
+            return;
+        }
+        #[cfg(windows)]
+        if self.tint != tint && let Some(finish) = &mut self.finish {
+            finish.update(h, self.shell);
+        }
+        let colour_only = same_shape;
         self.pad = pad;
+        self.tint = tint;
         let mut done = 0;
         for level in self.levels.clone() {
             let [triangles, vertices, ..] = &mut self.patches[level.patch..] else { continue };
@@ -469,16 +730,29 @@ impl Swap {
                 let mut now = vec![0u8; p.ours.len()];
                 h.memory().read(p.at, &mut now) && now == p.ours
             };
-            let Ok([bare, full, places]) = body_for(&vertices.orig, &triangles.orig, level, pad, self.face) else { continue };
+            let Ok([bare, full, places]) = body_for(&vertices.orig, &triangles.orig, level, pad, self.face, tint) else { continue };
             if !still(triangles) || !still(vertices) {
+                continue;
+            }
+            if colour_only {
+                if vertices.replace(h, &vertices.ours, &places) {
+                    vertices.ours = places;
+                    done += 1;
+                }
                 continue;
             }
             // The card may draw in between: first the old buttons' triangles go, then the new ones' vertices
             // come, then their triangles. The shell stays what it is all the while.
-            // SAFETY: the phone model's own buffers, checked when they became the Game Boy's.
-            let ok = unsafe { h.memory().write(triangles.at, &bare) && h.memory().write(vertices.at, &places) && h.memory().write(triangles.at, &full) };
-            (triangles.ours, vertices.ours) = (full, places);
-            done += usize::from(ok);
+            // Retain the last *successful* write for rollback even on partial failure.
+            {
+                if !triangles.replace(h, &triangles.ours, &bare) { continue; }
+                triangles.ours = bare;
+                if !vertices.replace(h, &vertices.ours, &places) { continue; }
+                vertices.ours = places;
+                if !triangles.replace(h, &triangles.ours, &full) { continue; }
+                triangles.ours = full;
+                done += 1;
+            }
         }
         h.log(LogLevel::Info, &format!("model swap: buttons {pad:?}, {done} of {} levels", self.levels.len()));
     }
@@ -491,18 +765,17 @@ impl Swap {
         let next = |a: usize| rd(h, a).filter(|v| ptr_ok(*v));
         let geometry = next(handler + 8).and_then(|root| next(root + 0x10)).ok_or("the phone's model isn't there yet")?;
         // Everything is read and made first, so that nothing changes unless all of it can.
-        let mut found = Vec::new();
-        for (i, (counts, part)) in PARTS.into_iter().enumerate() {
-            let at = geometry + 0x290 + i * 0x40;
-            let c = rd(h, at + 8).ok_or("the model's parts can't be read")?;
-            let have = (c & 0xffff, c >> 16 & 0xffff, c >> 40);
-            if have != counts {
-                return Err(format!("part {i} is {have:?}, not {counts:?}: another phone model"));
-            }
+        let layout = self.layout(h);
+        let mut found = Vec::with_capacity(layout.parts.len());
+        for (i, &(counts, part)) in layout.parts.iter().enumerate() {
+            let at = layout.check_part(h, geometry, i)?;
             let info = next(at).ok_or("no triangles")?;
             let data = next(info + 0x18).ok_or("no triangle data")?;
             let vertices = next(at + 0x28).and_then(|d| next(d + 0x18)).ok_or("no vertex buffer")?;
             let (n, raw) = buffer(h, vertices).ok_or_else(|| format!("part {i}: unknown vertex buffer at {vertices:#x}"))?;
+            if let Some(expected) = layout.vertices && n != expected[i] {
+                return Err(format!("part {i} expected {} vertices, saw {n}", expected[i]));
+            }
             let pts = points(&raw, n).ok_or_else(|| format!("part {i}: unknown axis mode"))?;
             found.push((counts, part, data, vertices, raw, pts));
         }
@@ -518,15 +791,47 @@ impl Swap {
         let face = [(lo[0] + hi[0]) / 2.0, lo[1] - (body::T - (hi[1] - lo[1])) / 3.0, (lo[2] + hi[2]) / 2.0];
         let put = |p: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| face[k] + p[k]) };
         // The live picture's space: x and up like the phone's, z out of the glass, from the glass's middle.
-        let glass = &found[2].5;
+        let glass = &found[layout.glass].5;
         let span = |k: usize| glass.iter().fold([f32::MAX, f32::MIN], |s, p| [s[0].min(p[k]), s[1].max(p[k])]);
         let mid = |k: usize| (span(k)[0] + span(k)[1]) / 2.0;
         let corner = |x: f32, z: f32| {
             let p = put([x, -LENS_OUT, z]);
             [p[0] - mid(0), p[2] - mid(2), mid(1) - p[1]]
         };
+        // Convert shell coordinates to the attached screen. On the six-part
+        // case the 72 x 118 mm calibration rectangle measured 1086 x 1783 px
+        // against the body's 1175 x 1982 px, with the two origins offset.
+        #[cfg(windows)]
+        let lens = {
+            let panel = |x, z| if layout.parts.len() == SIX.parts.len() {
+                corner(0.00010 + x * 0.98733, -0.002055 + z * 0.98255)
+            } else {
+                corner(x, z)
+            };
+            [panel(body::PLATE_LEFT, body::PLATE_BOTTOM), panel(body::PLATE_RIGHT, body::PLATE_TOP)]
+        };
+        #[cfg(not(windows))]
         let top = body::L / 2.0 - LENS_TOP;
+        #[cfg(not(windows))]
         let lens = [corner(LENS_X - LENS_W / 2.0, top - LENS_H), corner(LENS_X + LENS_W / 2.0, top)];
+        #[cfg(windows)]
+        {
+            let (_, screen) = picture_of(h, self.phone.ok_or("handset missing")?)?;
+            let c = rd(h, screen + 0xE0 + 8).ok_or("missing screen descriptor")?;
+            if (c & 0xffff, c >> 16 & 0xffff, c >> 40) == mounted::COUNTS {
+                let mut hide = Vec::with_capacity(found.len());
+                for (i, (_, _, _, vertices, raw, pts)) in found.into_iter().enumerate() {
+                    let at = layout.check_part(h, geometry, i)?;
+                    let mut collapsed = raw.clone();
+                    place(&mut collapsed, &vec![put([0., body::T / 2., 0.]); pts.len()], &[]);
+                    let mut p = Patch::new(vertices, raw, collapsed);
+                    p.attach(h, next(at + 0x28).ok_or("missing handset vertices")?)?;
+                    hide.push(p);
+                }
+                return self.mount(h, screen, pad, lens, hide);
+            }
+        }
+        let tint = self.shell_tint();
         let (mut patches, mut levels) = (Vec::new(), Vec::new());
         for (i, (counts, part, data, vertices, raw, pts)) in found.into_iter().enumerate() {
             let ours = match part {
@@ -541,25 +846,56 @@ impl Swap {
                         return Err(format!("part {i}: its triangles can't be read"));
                     }
                     let level = Level { patch: patches.len(), lod, counts };
-                    let [_, new, ours] = body_for(&raw, &old, level, pad, face).map_err(|why| format!("part {i}: {why}"))?;
+                    let [_, new, ours] = body_for(&raw, &old, level, pad, face, tint).map_err(|why| format!("part {i}: {why}"))?;
                     levels.push(level);
-                    patches.push(Patch { at: data, orig: old, ours: new });
+                    patches.push(Patch::new(data, old, new));
                     ours
                 }
             };
-            patches.push(Patch { at: vertices, orig: raw, ours });
+            patches.push(Patch::new(vertices, raw, ours));
         }
-        let mut bad = 0;
-        for p in &patches {
-            // SAFETY: the phone model's own buffers, whose sizes and layout were checked above.
-            bad += u32::from(!unsafe { h.memory().write(p.at, &p.ours) });
+        #[cfg(windows)]
+        {
+            let (vertices, screen) = picture_of(h, self.phone.ok_or("handset missing")?)?;
+            let (4, raw) = buffer(h, vertices).ok_or("missing screen quad")? else {
+                return Err("unknown screen quad".into());
+            };
+            let mut panel = Patch::new(vertices, raw.clone(), raw);
+            panel.attach(h, next(screen + 0xE0 + 0x28).ok_or("missing screen buffer")?)?;
+            if !place_corners(&mut panel.ours, lens) { return Err("unsupported screen layout".into()); }
+            let mut parts = patches.iter_mut();
+            for (i, &(_, part)) in layout.parts.iter().enumerate() {
+                let at = layout.check_part(h, geometry, i)?;
+                if matches!(part, Part::Body(_)) {
+                    parts.next().ok_or("missing meshlet patch")?
+                        .attach(h, next(at).ok_or("missing meshlets")?)?;
+                }
+                parts.next().ok_or("missing vertex patch")?
+                    .attach(h, next(at + 0x28).ok_or("missing vertex data")?)?;
+            }
+            for p in &patches {
+                let mut now = vec![0; p.orig.len()];
+                if !h.memory().read(p.at, &mut now) || now != p.orig { return Err("phone streamed out".into()); }
+            }
         }
-        h.log(LogLevel::Info, &format!("model swap: {} pieces, {bad} failed, buttons {pad:?}, phone {lo:.3?}..{hi:.3?}", patches.len()));
+        let done = patches.iter().take_while(|p| p.replace(h, &p.orig, &p.ours)).count();
+        let bad = patches.len() - done;
+        h.log(LogLevel::Info, &format!("model swap: {} parts, {} patches, {bad} failed, buttons {pad:?}, phone {lo:.3?}..{hi:.3?}", layout.parts.len(), patches.len()));
+        patches.truncate(done);
         (self.patches, self.levels, self.face, self.pad) = (patches, levels, face, pad);
+        self.tint = tint;
         self.lens = Some(lens);
-        self.colour = colour_of(h, geometry);
+        if bad != 0 {
+            self.restore(h);
+            return Err("could not change all parts of the phone".into());
+        }
+        #[cfg(windows)]
+        { self.finish = shell::Finish::apply(h, geometry, layout, self.shell); }
+        #[cfg(not(windows))]
+        { self.colour = colour_of(h, geometry);
         if self.colour.is_none() {
             h.log(LogLevel::Warn, "model swap: unknown body material, the shell keeps the phone's colour");
+        }
         }
         self.keep(h, 1.0);
         Ok(())
@@ -568,6 +904,16 @@ impl Swap {
     /// Puts the phone's own model back, where the memory still holds ours (the game may have streamed the
     /// model out and reused it).
     pub fn restore(&mut self, h: &Host) {
+        #[cfg(windows)]
+        if self.model.take().is_some() {
+            // Unhide the phone and restore its two screen triangles before
+            // putting the original vertex stream back.
+            self.patches.reverse();
+        }
+        #[cfg(windows)]
+        if let Some(finish) = self.finish.take() {
+            finish.restore(h);
+        }
         if let Some(c) = self.colour.take() {
             c.restore(h);
         }
@@ -577,11 +923,7 @@ impl Swap {
         self.levels.clear();
         let (mut put, all) = (0, self.patches.len());
         for p in self.patches.drain(..) {
-            let mut now = vec![0u8; p.ours.len()];
-            if h.memory().read(p.at, &mut now) && now == p.ours {
-                // SAFETY: writing back the exact bytes read from this buffer before.
-                put += u32::from(unsafe { h.memory().write(p.at, &p.orig) });
-            }
+            put += u32::from(p.replace(h, &p.ours, &p.orig));
         }
         if all > 0 {
             h.log(LogLevel::Info, &format!("model swap: put back {put} of {all}"));

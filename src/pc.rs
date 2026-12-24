@@ -328,6 +328,9 @@ impl Pc {
                 Some(what) => format!("The last change: {what}"),
                 None => "Nothing to take back yet.".into(),
             },
+            #[cfg(windows)]
+            Act::Center => "Open the Poke Center here.\nA  heal and trade".into(),
+            #[cfg(not(windows))]
             Act::Center => "Heals and trades at every ATM.\nA  mark the nearest on the map".into(),
             Act::Go(Page::Pocket(_)) => "A opens this pocket.".into(),
             Act::Item(_) | Act::Apricorn(_) | Act::Candy(_) => AMOUNT.into(),

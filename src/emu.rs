@@ -6,7 +6,10 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 use pengvin_mod::audio::Audio;
+#[cfg(windows)]
+use crate::windows::audio::Audio;
 
 use crate::pk::game::{Memory, WEEK};
 use crate::{app, brought, keeper};
@@ -109,22 +112,25 @@ unsafe extern "C" fn sink(samples: *const i16, frames: usize, rate: u32, channel
         }
         if o.format != (rate, channels) || o.stream == 0 {
             if o.stream != 0 {
-                o.audio.stream_close(o.stream);
+                let id = o.stream;
+                o.audio.stream_close(id);
             }
-            o.stream = o.audio.stream_open(rate, channels as u16, o.volume).unwrap_or(0);
+            let volume = o.volume;
+            o.stream = o.audio.stream_open(rate, channels as u16, volume).unwrap_or(0);
             o.format = (rate, channels);
         }
         if o.stream == 0 {
             return;
         }
         // Keep latency bounded: drop this chunk if more than ~120 ms is already queued.
-        if o.audio.stream_queued(o.stream) > (rate * channels / 8) as usize {
+        let id = o.stream;
+        if o.audio.stream_queued(id) > (rate * channels / 8) as usize {
             return;
         }
         // SAFETY: the core hands `frames * channels` interleaved samples.
         let pcm = unsafe { std::slice::from_raw_parts(samples, frames * channels as usize) };
         let f: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
-        o.audio.stream_write(o.stream, &f);
+        o.audio.stream_write(id, &f);
     });
 }
 
@@ -132,7 +138,8 @@ pub fn set_volume(volume: f32) {
     if let Some(mut o) = out() {
         o.volume = volume;
         if o.stream != 0 {
-            o.audio.stream_set_volume(o.stream, volume);
+            let id = o.stream;
+            o.audio.stream_set_volume(id, volume);
         }
     }
 }
@@ -140,7 +147,8 @@ pub fn set_volume(volume: f32) {
 fn silence(muted: bool) {
     if let Some(mut o) = out() {
         if muted && o.stream != 0 {
-            o.audio.stream_flush(o.stream);
+            let id = o.stream;
+            o.audio.stream_flush(id);
         }
         o.muted = muted;
     }
@@ -247,6 +255,15 @@ impl Machine {
         Self { data, loaded: None, next: Instant::now(), autosave: Instant::now() }
     }
 
+    #[cfg(windows)]
+    pub fn stop_audio(&self) {
+        unsafe { digamma_set_audio_sink(None) };
+        if let Some(mut out) = out() {
+            let stream = std::mem::take(&mut out.stream);
+            if stream != 0 { out.audio.stream_close(stream); }
+        }
+    }
+
     /// One without sound, for tests.
     #[cfg(test)]
     pub fn silent(data: PathBuf) -> Self {
@@ -261,6 +278,10 @@ impl Machine {
     pub fn load(&mut self, name: &str, resume: bool) -> Result<(), String> {
         self.unload();
         FRAME.lock().unwrap_or_else(|e| e.into_inner()).width = 0;
+        // A name can also come from the persisted last-cartridge setting.
+        if !app::valid_cartridge(name) {
+            return Err("invalid cartridge name".into());
+        }
         let system = system_of(name).ok_or("unknown cartridge type")?;
         let rom = self.data.join("roms").join(name);
         let save = self.data.join("saves").join(format!("{name}.sav"));

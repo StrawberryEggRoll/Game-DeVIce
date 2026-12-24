@@ -65,6 +65,8 @@ What's new: see [CHANGELOG.md](CHANGELOG.md).
 
 Get `game-device-<version>.zip` from [Releases](../../releases).
 
+On Windows with VODKA or LMB, see the [Windows guide](WINDOWS.md) for the VISE plugin, installer and build instructions. The instructions below are for PengVIn on Linux.
+
 ## Requirements
 
 - PengVIn **unstable 66d550a** or newer, the first one where mods can add phone apps (mod ABI 1.7). PengVIn's stable 0.3.1 (2aba0df) is one day older than that and refuses to load it. Tested on unstable 1d6b2fc.

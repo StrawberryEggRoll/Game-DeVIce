@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
+#[cfg(windows)]
+use crate::windows::world::{Host, LogLevel};
+#[cfg(not(windows))]
 use pengvin_mod::{Host, LogLevel};
 
 use crate::glass::LCD;

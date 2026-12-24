@@ -13,6 +13,7 @@ static ROUGH: &[u8; SIDE * SIDE] = include_bytes!("art/rough.bin");
 /// The print on the lens, for the phone's glass: (count, r, g, b) runs.
 static LENS: &[u8] = include_bytes!("art/lens.bin");
 
+#[cfg(not(windows))]
 /// Nintendo's own colours first, then some more.
 pub const SHELLS: [(&str, [u8; 3]); 20] = [
     ("Atomic Purple", [112, 84, 172]),
@@ -37,6 +38,33 @@ pub const SHELLS: [(&str, [u8; 3]); 20] = [
     ("Chocolate", [96, 62, 44]),
 ];
 
+#[cfg(windows)]
+/// Keep existing indices stable for saved console profiles. Leave headroom
+/// for highlights and keep a little blue in Black to show the moulding.
+pub const SHELLS: [(&str, [u8; 3]); 21] = [
+    ("Atomic Purple", [94, 34, 178]),
+    ("Grape", [60, 14, 129]),
+    ("Berry", [196, 6, 66]),
+    ("Teal", [0, 142, 155]),
+    ("Dandelion", [237, 162, 3]),
+    ("Kiwi", [77, 171, 4]),
+    ("Ice Blue", [63, 166, 224]),
+    ("Midnight Blue", [9, 23, 95]),
+    ("Gold", [186, 119, 22]),
+    ("Silver", [145, 151, 164]),
+    ("Classic Grey", [162, 157, 147]),
+    ("Charcoal", [36, 37, 41]),
+    ("White", [216, 214, 209]),
+    ("Cherry Red", [182, 4, 14]),
+    ("Orange", [229, 68, 3]),
+    ("Pink", [231, 59, 133]),
+    ("Mint", [51, 194, 134]),
+    ("Forest Green", [6, 82, 30]),
+    ("Royal Blue", [10, 44, 201]),
+    ("Chocolate", [82, 38, 15]),
+    ("Black", [10, 11, 13]),
+];
+
 pub fn names() -> [&'static str; SHELLS.len()] {
     SHELLS.map(|s| s.0)
 }
@@ -48,8 +76,16 @@ pub fn colour(shell: u32) -> [u8; 3] {
 /// The body's colour texture with this shell.
 pub fn body(shell: u32) -> Art {
     let c = colour(shell).map(u32::from);
+    // On near-black plastic the baked grain can exceed the base colour.
+    // Scale it with the pigment, leaving the artwork on non-shell texels alone.
+    #[cfg(not(windows))]
+    let dark = 0;
+    #[cfg(windows)]
+    let dark = 64u32.saturating_sub(c[0].max(c[1]).max(c[2]));
     let texel = |t: &[u8; 4]| {
-        let k: [u8; 3] = std::array::from_fn(|i| (u32::from(t[i]) + c[i] * u32::from(t[3]) / 128).min(255) as u8);
+        let share = u32::from(t[3]);
+        let grain = 128 - dark * share.min(128) / 64;
+        let k: [u8; 3] = std::array::from_fn(|i| ((u32::from(t[i]) * grain + c[i] * share) / 128).min(255) as u8);
         [k[0], k[1], k[2], 255]
     };
     Art { w: SIDE, h: SIDE, rgba: BODY.as_chunks::<4>().0.iter().flat_map(texel).collect() }

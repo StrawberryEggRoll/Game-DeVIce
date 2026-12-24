@@ -4,12 +4,55 @@
 //! the clocks.
 fn base() -> cc::Build {
     let mut b = cc::Build::new();
+    if windows() {
+        // The cores use GNU C and POSIX headers. LLVM-MinGW (UCRT) emits
+        // ordinary x64 COFF objects which can be archived by MSVC lib.exe.
+        let root = std::path::PathBuf::from(std::env::var_os("LLVM_MINGW").expect("Use windows/build.cmd or set LLVM_MINGW"));
+        b.compiler(root.join("bin/x86_64-w64-mingw32-clang.exe"))
+            .no_default_flags(true)
+            .flag("-O2")
+            .flag("-fno-function-sections")
+            .flag("-fno-data-sections");
+    }
     b.include("upstream").std("gnu11").opt_level(2).warnings(false).pic(true);
     for d in ["DIGAMMA_HAVE_GBA", "DIGAMMA_HAVE_NES", "DIGAMMA_HAVE_SNES", "DIGAMMA_HAVE_GENESIS"] {
         b.define(d, None);
     }
-    b.define("_GNU_SOURCE", None);
+    if !windows() {
+        b.define("_GNU_SOURCE", None);
+    }
     b
+}
+
+fn windows() -> bool {
+    std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc")
+}
+
+fn compile(build: cc::Build, name: &str) {
+    if !windows() {
+        build.compile(name);
+        return;
+    }
+    // FCEUmm alone has over 500 sources. Use a bounded pool and keep
+    // deterministic member order, without an extra Cargo dependency.
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let compiler = build.get_compiler();
+    let files: Vec<_> = build.get_files().collect();
+    let objects: Vec<_> = (0..files.len()).map(|i| out.join(format!("{name}_{i}.obj"))).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(10).min(files.len());
+    std::thread::scope(|s| {
+        for lane in 0..workers {
+            let jobs = files.iter().zip(&objects).skip(lane).step_by(workers);
+            let tool = &compiler;
+            s.spawn(move || {
+                for (file, obj) in jobs {
+                    let status = tool.to_command().arg("-c").arg(file).arg("-o").arg(obj).status().unwrap();
+                    assert!(status.success(), "C compilation failed for {}", file.display());
+                }
+            });
+        }
+    });
+    cc::Build::new().objects(objects).compile(name);
 }
 
 fn dir(path: &str) -> Vec<String> {
@@ -30,17 +73,29 @@ fn main() {
 
     // Frontend glue + Game Boy (binjgb). Linked first, so it goes in first.
     let mut common = base();
-    for f in ["upstream/emulation.c", "src/access/gb_core_memory.c", "upstream/rom_library.c", "upstream/save_file.c",
+    if windows() {
+        println!("cargo:rerun-if-changed=windows/sony.c");
+        cc::Build::new().file("windows/sony.c").compile("gd_sony");
+        common.flag("-fms-extensions").file("src/access/windows_runtime.c");
+    } else {
+        common.file("upstream/emulation.c").file("upstream/save_file.c");
+    }
+    for f in ["src/access/gb_core_memory.c", "upstream/rom_library.c",
               "upstream/vendor/binjgb/common.c", "src/access/binjgb_memory.c", "upstream/vendor/binjgb/memory.c"] {
         common.file(f);
     }
-    common.compile("digamma_common");
+    compile(common, "digamma_common");
 
     // Game Boy Advance (mGBA, GBA only)
     let up = "upstream/cores/gba/mgba-0.10.5";
     let mut gba = base();
     gba.include(format!("{up}/include")).include(format!("{up}/src"))
         .flag("-include").flag("upstream/cores/gba/platform.h");
+    if windows() {
+        // Pick UCRT's standard C formatting functions before mGBA selects
+        // the optional MinGW-only printf/strtof replacements.
+        gba.flag("-include").flag("stdio.h").flag("-include").flag("stdlib.h");
+    }
     for d in ["M_CORE_GBA", "DISABLE_THREADING", "MGBA_STANDALONE", "USE_VFS_FILE", "HAVE_STRDUP"] {
         gba.define(d, None);
     }
@@ -64,7 +119,7 @@ fn main() {
     for f in ["gb/audio.c", "third-party/blip_buf/blip_buf.c", "third-party/inih/ini.c"] {
         gba.file(format!("{up}/src/{f}"));
     }
-    gba.compile("digamma_gba");
+    compile(gba, "digamma_gba");
 
     // NES (FCEUmm)
     let src = "upstream/cores/nes/upstream/src";
@@ -77,12 +132,16 @@ fn main() {
         for i in &nes_includes {
             b.include(i);
         }
+        if windows() {
+            // This libretro core is private to the handheld, not a DLL API.
+            b.define("RETRO_API", "RETRO_CALLCONV");
+        }
         b.flag("-include").flag("upstream/cores/nes/namespace.h");
         b
     };
     let mut nes_shim = nes_build();
     nes_shim.file("upstream/cores/nes/nes.c");
-    nes_shim.compile("digamma_nes_shim");
+    compile(nes_shim, "digamma_nes_shim");
     let mut nes = nes_build();
     nes.define("__LIBRETRO__", None).define("FCEU_VERSION_NUMERIC", "9900")
         .define("FRONTEND_SUPPORTS_RGB888", None).define("NDEBUG", None);
@@ -97,17 +156,24 @@ fn main() {
         nes.file(format!("{common_dir}/{n}.c"));
     }
     nes.files(dir(&format!("{src}/boards"))).files(dir(&format!("{src}/input")));
-    nes.compile("digamma_nes");
+    compile(nes, "digamma_nes");
 
     // SNES (LakeSnes)
     let mut snes = base();
     snes.flag("-fno-strict-aliasing").file("upstream/cores/snes/adapter.c").files(dir("upstream/cores/snes/upstream/snes"));
-    snes.compile("digamma_snes");
+    compile(snes, "digamma_snes");
 
     // Genesis (ClownMDEmu)
     let mut gen_ = base();
     gen_.define("NDEBUG", None).file("upstream/cores/genesis/genesis.c").file("upstream/cores/genesis/vendor/unity.c");
-    gen_.compile("digamma_genesis");
+    compile(gen_, "digamma_genesis");
+
+    if windows() {
+        println!("cargo:rerun-if-env-changed=LLVM_MINGW");
+        println!("cargo:rustc-link-lib=shlwapi");
+        println!("cargo:rustc-link-lib=shell32");
+        return;
+    }
 
     println!("cargo:rustc-link-lib=m");
     // Every symbol must resolve when the mod is built, not when the game loads it.
