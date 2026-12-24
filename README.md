@@ -20,7 +20,9 @@ A native [PengVIn](https://app.radicle.xyz/nodes/seed.radicle.garden/rad:z2K8fti
 
 ## Link cable
 
-![Two characters battle each other in Pokémon with a link cable between their Game Boys](docs/link-battle.gif)
+| A battle | A trade |
+|---|---|
+| ![Two characters battle each other in Pokémon with a link cable between their Game Boys](docs/link-battle.gif) | ![A Pikachu goes through the link cable from one Game Boy to the other](docs/link-trade.gif) |
 
 *Staged for the camera with a test build, in the real game. In the mod each of you plays in your own game, and the cable goes over the internet.*
 
