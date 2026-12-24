@@ -31,6 +31,8 @@ mod atm;
 mod atms;
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod speaker;
 mod bill;
 mod body;
 mod brought;

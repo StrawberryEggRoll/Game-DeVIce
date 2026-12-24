@@ -291,6 +291,11 @@ impl<M: Machine> Link<M> {
         self.broken
     }
 
+    /// The machine is in the middle of a frame.
+    pub fn is_within(&self) -> bool {
+        self.me.within
+    }
+
     /// Nothing has gone through for a while.
     pub fn is_quiet(&self) -> bool {
         self.now() - self.me.active > SECOND / 4

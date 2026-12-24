@@ -75,8 +75,29 @@ void digamma_gb_back(const void *shot)
     digamma_binjgb_back(core, frame + 1);
 }
 
-/* Until this is off again, nothing of what the machine does is seen or heard. */
-void digamma_gb_rehearse(int on)
+/* The sound of another course of the game, one that is only to be heard: how far its own is. */
+static struct {
+    uint32_t freq_counter, divisor;
+    int32_t dc[2];
+} aside;
+
+static void leave_aside(const AudioBuffer *audio)
+{
+    aside.freq_counter = audio->freq_counter;
+    aside.divisor = audio->divisor;
+    memcpy(aside.dc, audio_dc, sizeof audio_dc);
+}
+
+/* Its sound begins where the machine's is now. */
+void digamma_gb_aside(void)
+{
+    drain_audio();
+    leave_aside(emulator_get_audio_buffer(core));
+}
+
+/* Until this is off again, nothing of what the machine does is seen. Nor heard, or (`aloud`) it is the other course of the game that is
+ * heard. */
+void digamma_gb_rehearse(int on, int aloud)
 {
     static digamma_audio_sink sink;
     static AudioBuffer sound;
@@ -88,8 +109,16 @@ void digamma_gb_rehearse(int on)
         sound = *audio;
         memcpy(dc, audio_dc, sizeof dc);
         sink = audio_sink;
-        audio_sink = NULL;
+        if (aloud) {
+            audio->freq_counter = aside.freq_counter;
+            audio->divisor = aside.divisor;
+            memcpy(audio_dc, aside.dc, sizeof audio_dc);
+        } else {
+            audio_sink = NULL;
+        }
     } else {
+        if (aloud)
+            leave_aside(audio);
         *audio = sound;
         memcpy(audio_dc, dc, sizeof dc);
         audio_sink = sink;

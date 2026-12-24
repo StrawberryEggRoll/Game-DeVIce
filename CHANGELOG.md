@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.6.0 (2026-12-24)
+## 0.6.1 (2026-12-24)
+
+Everything new since 0.5.1:
 
 - **Link cable.** Trade and battle with a friend over the internet, each of you in your own game: Pause → PengVIn → Mods → Game DeVIce → **Link cable**. One of you opens a room, the other one enters its code. Then both go to the link desk in the cartridge's game, as with two real Game Boys.
   - For Game Boy and Game Boy Color cartridges. You both need the same game in the same version; the official English Red, Blue, Yellow, Gold, Silver and Crystal can also be linked with each other.
@@ -10,6 +12,8 @@
 - **Fixed: a drink in the other hand** was right in front of the Game Boy. Now you don't see it until you put the Game Boy away.
 - **Fixed: "ERROR 011 SRAM/WRAM mismatch"** in Polished Crystal, after a crash with the Game Boy out or after loading an older save state. Nothing that was saved was lost, but the game didn't start until **Restart game**. Now the save and its state are always written together.
 - **Fixed: the phone stayed up** when you put the Game Boy away right after taking it out.
+
+*0.6.0 was up for a few hours with the same changes, but its music kept breaking off while two games were linked. The two versions can be linked with each other.*
 
 ## 0.5.1 (2026-12-24)
 

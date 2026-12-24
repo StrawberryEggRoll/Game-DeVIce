@@ -94,6 +94,51 @@ struct Out {
     stream: u32,
     format: (u32, u32),
     muted: bool,
+    /// Who plays right now, and who is heard: the game, or (true) its other course, while it waits for another player (`play_on`).
+    plays: bool,
+    heard: bool,
+    /// How much each of the two has played.
+    played: [u64; 2],
+    /// So much of what comes next has been heard already.
+    skip: usize,
+    /// The last that was heard, left and right, and how far what came next was from it where the sound doesn't go on from there.
+    last: [f32; 2],
+    step: [f32; 2],
+    torn: bool,
+}
+
+impl Out {
+    fn new(audio: Audio, volume: f32) -> Self {
+        Self { audio, volume, stream: 0, format: (0, 0), muted: true, plays: false, heard: false, played: [0; 2], skip: 0, last: [0.0; 2], step: [0.0; 2], torn: false }
+    }
+
+    /// Sound that waits to be heard, in seconds. None = there is none to be heard now.
+    fn waits(&self) -> Option<f32> {
+        let (rate, channels) = self.format;
+        (!self.muted && self.stream != 0).then(|| self.audio.stream_queued(self.stream) as f32 / (rate * channels) as f32)
+    }
+
+    /// Where the sound doesn't go on from what was heard last there is a step, which clicks. It is spread over some milliseconds.
+    fn mend(&mut self, sound: &mut [f32]) {
+        let (rate, channels) = (self.format.0 as f32, self.format.1 as usize);
+        if std::mem::take(&mut self.torn) {
+            for (step, (last, next)) in self.step.iter_mut().zip(self.last.iter().zip(sound.iter())) {
+                *step = last - next;
+            }
+        }
+        if self.step.iter().any(|s| s.abs() > 1e-4) {
+            let fade = (-1.0 / (0.003 * rate)).exp();
+            for frame in sound.chunks_exact_mut(channels) {
+                for (s, step) in frame.iter_mut().zip(&mut self.step) {
+                    *s = (*s + *step).clamp(-1.0, 1.0);
+                    *step *= fade;
+                }
+            }
+        }
+        if let Some(end) = sound.chunks_exact(channels).next_back() {
+            self.last[..channels].copy_from_slice(end);
+        }
+    }
 }
 
 static OUT: OnceLock<Mutex<Out>> = OnceLock::new();
@@ -108,7 +153,14 @@ unsafe extern "C" fn sink(samples: *const i16, frames: usize, rate: u32, channel
             return;
         }
         let Some(mut o) = out() else { return };
-        if o.muted {
+        let plays = o.plays;
+        o.played[usize::from(plays)] += frames as u64;
+        if o.muted || plays != o.heard {
+            return;
+        }
+        let known = std::mem::take(&mut o.skip);
+        if known >= frames {
+            o.skip = known - frames;
             return;
         }
         if o.format != (rate, channels) || o.stream == 0 {
@@ -123,11 +175,13 @@ unsafe extern "C" fn sink(samples: *const i16, frames: usize, rate: u32, channel
         }
         // Keep latency bounded: drop this chunk if more than ~120 ms is already queued.
         if o.audio.stream_queued(o.stream) > (rate * channels / 8) as usize {
+            o.torn = true;
             return;
         }
         // SAFETY: the core hands `frames * channels` interleaved samples.
         let pcm = unsafe { std::slice::from_raw_parts(samples, frames * channels as usize) };
-        let f: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        let mut f: Vec<f32> = pcm[known * channels as usize..].iter().map(|&s| f32::from(s) / 32768.0).collect();
+        o.mend(&mut f);
         o.audio.stream_write(o.stream, &f);
     });
 }
@@ -141,6 +195,13 @@ pub fn set_volume(volume: f32) {
     }
 }
 
+/// Who plays from here on: the game's other course, or the game.
+fn aloud(aside: bool) {
+    if let Some(mut o) = out() {
+        o.plays = aside;
+    }
+}
+
 fn silence(muted: bool) {
     if let Some(mut o) = out() {
         if muted && o.stream != 0 {
@@ -150,7 +211,23 @@ fn silence(muted: bool) {
     }
 }
 
+/// With less sound than this left (in seconds) the game's other course takes over, and it plays so far ahead. That covers a frame, and
+/// what a loudspeaker takes at a time.
+const SOON: f32 = 0.045;
+const AHEAD: f32 = 0.060;
+/// So much has to be left when the game is heard again.
+const ENOUGH: f32 = 0.035;
+/// The game is heard again when it has run for so many frames.
+const FLOWS: u32 = 8;
+/// If the other player's game stands still, the music goes on for so long.
+const PLAYS_ON: Duration = Duration::from_secs(3);
+/// The other course begins anew where the game is after so long.
+const APART: Duration = Duration::from_secs(4);
+
 // ---- machine ----------------------------------------------------------------------------------
+
+/// So far behind a game with the cable in may be: it catches up.
+const LATE: Duration = Duration::from_millis(250);
 
 pub struct Frame {
     pub rgba: Vec<u8>,
@@ -304,7 +381,7 @@ fn cpath(p: &Path) -> Result<CString, String> {
 
 impl Machine {
     pub fn new(data: PathBuf, audio: Audio, volume: f32) -> Self {
-        let _ = OUT.set(Mutex::new(Out { audio, volume, stream: 0, format: (0, 0), muted: true }));
+        let _ = OUT.set(Mutex::new(Out::new(audio, volume)));
         // SAFETY: `sink` lives as long as the library, which is never unloaded.
         unsafe { digamma_set_audio_sink(Some(sink)) };
         Self::silent(data)
@@ -601,6 +678,7 @@ impl Machine {
 
     /// Takes it out.
     pub fn unplug(&mut self) {
+        self.end_aside();
         if let Some(plug) = self.plug.take() {
             plug.pull();
         }
@@ -637,6 +715,7 @@ impl Machine {
 
     pub fn pause(&mut self) {
         silence(true);
+        self.end_aside();
         if std::mem::replace(&mut self.plays, false) {
             self.flush();
         }
@@ -691,9 +770,8 @@ impl Machine {
         let mut done = 0;
         while done < 4 * speed {
             let now = Instant::now();
-            if now.saturating_duration_since(self.next) > period * 6 {
-                self.next = now;
-            }
+            // It makes up for the time that it had to wait, but not for all of a long one: nobody would see what happens then.
+            self.next = self.next.max(now.checked_sub(LATE).unwrap_or(now));
             plug.attend();
             if self.next > now && !plug.is_awaited() || !plug.frame(self.keys as u8) {
                 break;
@@ -704,6 +782,40 @@ impl Machine {
         }
         self.plug = Some(plug);
         self.has_run_on(done);
+        self.play_on();
+    }
+
+    /// While the game stands still and waits for the other player, its music would stop. On a real Game Boy it plays on. So another
+    /// course of the game goes on from there, as if nothing ever came over the cable, and that one is heard. Nobody sees it, and nothing
+    /// that it does counts. When the game runs again, it is heard again.
+    fn play_on(&mut self) {
+        let Some(plug) = &mut self.plug else { return };
+        let Some(waits) = out().and_then(|o| o.waits()) else { return };
+        if plug.aside().is_none() && plug.stands() > Duration::ZERO && waits < SOON {
+            plug.begin_aside();
+            if let Some(mut o) = out() {
+                (o.heard, o.played[1], o.skip) = (true, o.played[0], 0);
+            }
+        }
+        let Some(age) = plug.aside() else { return };
+        let flows = plug.stands().is_zero() && plug.flows() >= FLOWS && self.next + Self::period() > Instant::now();
+        // After a while the two are too far apart.
+        if flows || age > APART && plug.stands().is_zero() {
+            self.end_aside();
+        } else if waits < AHEAD && plug.stands() < PLAYS_ON {
+            plug.play_aside(aloud);
+        }
+    }
+
+    /// The game itself is heard again. If its other course is only a little ahead, just what that has played already is left out.
+    fn end_aside(&mut self) {
+        let Some(plug) = self.plug.as_mut().filter(|p| p.aside().is_some()) else { return };
+        plug.end_aside();
+        let Some(mut o) = out() else { return };
+        let ahead = o.played[1] as i64 - o.played[0] as i64;
+        let room = (o.waits().unwrap_or(0.0) - ENOUGH) * o.format.0 as f32;
+        o.heard = false;
+        (o.skip, o.torn) = if (0..=room as i64).contains(&ahead) { (ahead as usize, o.torn) } else { (0, true) };
     }
 
     fn has_run_on(&mut self, frames: u32) {
@@ -795,6 +907,31 @@ pub mod tests {
         );
         rom[0x150..0x150 + code.len()].copy_from_slice(&code);
         rom
+    }
+
+    /// A Game Boy cartridge that plays a tone, always another one, and listens at its link port for a byte.
+    pub fn waiting_cartridge() -> Vec<u8> {
+        let mut rom = std::fs::read("tests/demo.gbc").unwrap();
+        let code = bytes("3E80E026 3E77E024 3EFFE025 3E80E011 3EF0E012 3E00E013 3E86E014 3E42E001 3E80E002 3CE013 0600 05 20FD 18F6");
+        rom[0x150..0x150 + code.len()].copy_from_slice(&code);
+        rom
+    }
+
+    /// Where the sound breaks off and goes on elsewhere there is no step, and soon it is as it should be.
+    #[test]
+    fn a_tear_in_the_sound_is_mended() {
+        let mut o = Out::new(crate::speaker::new(&std::env::temp_dir().join("game-device-mend.pcm")), 1.0);
+        o.format = (32768, 2);
+        let wave = |level: f32| (0..656).flat_map(|i| [level + (i as f32 / 20.0).sin() / 10.0, -level]).collect::<Vec<_>>();
+        let mut heard = wave(0.4);
+        o.mend(&mut heard);
+        assert_eq!(heard, wave(0.4), "nothing is torn yet");
+        o.torn = true;
+        let mut next = wave(-0.4);
+        o.mend(&mut next);
+        assert!((next[0] - heard[1310]).abs() < 0.01 && (next[1] - heard[1311]).abs() < 0.01, "it goes on where it was");
+        assert!(next[1200..].iter().zip(&wave(-0.4)[1200..]).all(|(a, b)| (a - b).abs() < 0.01), "after 18 ms it is itself");
+        assert!(!o.torn);
     }
 
     /// A Game Boy Advance cartridge that calls itself Pokémon Emerald, so it has a clock. It reads the chip again and again and

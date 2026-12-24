@@ -1,7 +1,7 @@
 //! The test bench for the link cable: one handheld without the car game around it, but with all of the mod that has to do with the
 //! cable, played by commands on its standard input. Two of these are two players.
 //!
-//!   DG_DATA=folder DG_ROM=GBC/name.gbc DG_CABLE=program  cargo test --release side -- --ignored --nocapture
+//!   DG_DATA=folder DG_ROM=GBC/name.gbc DG_CABLE=program [DG_SOUND=file]  cargo test --release side -- --ignored --nocapture
 //!
 //! Every line is "NUMBER WORD ARGUMENTS", and its answer "NUMBER ok ..." or "NUMBER no ...".
 
@@ -48,7 +48,9 @@ fn side() {
         [] => Err(std::io::Error::from_raw_os_error(101)),
         [first, ref rest @ ..] => Command::new(first).args(rest).arg(socket).spawn().map(drop),
     };
-    let (mut machine, mut app, mut cable) = (Machine::silent(data.clone()), App::new(data.clone()), Cable::new(data, Box::new(start)));
+    let sound = env("DG_SOUND");
+    let machine = if sound.is_empty() { Machine::silent(data.clone()) } else { Machine::new(data.clone(), crate::speaker::new(Path::new(&sound)), 1.0) };
+    let (mut machine, mut app, mut cable) = (machine, App::new(data.clone()), Cable::new(data, Box::new(start)));
     let (tell, commands) = channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok).chain(["0 quit".to_owned()]) {
