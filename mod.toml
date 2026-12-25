@@ -1,8 +1,8 @@
 name = "Game DeVIce"
-version = "0.6.1"
+version = "0.6.2"
 author = "StrawberryEggRoll (port of Bentley734's Digamma, GPL-3.0; Game Boy Color model by Wikiti, CC BY 4.0)"
 description = "Pull out a Game Boy Color and play your own GB, GBC, GBA, NES, SNES and Genesis games. Link cable: trade and battle with a friend over the internet. Optional extras for Pokemon Polished Crystal: a save editor on the phone, and healing and trades at every ATM."
 library = "libgame_device.so"
 abi = "1.7"
 network = true
-enabled = true
+enabled = false

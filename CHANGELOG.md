@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2 (2026-12-25)
+
+- **Fixed: a black screen on the Game Boy** when PengVIn's console setting is on **Series S**. The phone's own dark screen also stuck out behind the shell there.
+- **Fixed: only one hand held the Game Boy**, like a phone, with the **Kerosene** mod installed. Now both hands hold it.
+- **The mod is switched off after you extract the zip by hand.** Switch it on in the PengVIn Launcher, under Mods. If it was on before, check that it still is.
+
 ## 0.6.1 (2026-12-24)
 
 Everything new since 0.5.1:

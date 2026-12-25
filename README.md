@@ -112,7 +112,7 @@ Get `game-device-<version>.zip` from [Releases](../../releases).
 
 1. Close the game.
 2. Extract the zip into `~/.local/share/PengVIn/mods/`. Make the `mods` folder if it's missing.
-3. Check that `~/.local/share/PengVIn/mods/game-device/mod.toml` exists.
+3. Switch **Game DeVIce** on in the PengVIn Launcher, under Mods.
 4. Start the game once, so that the mod makes its folders, and copy your cartridge files (not zipped) into `~/.local/share/PengVIn/mods/.pengvin/data/game-device/roms/`.
 5. Press **F6**, or open the phone and choose **Game Boy Color**.
 
