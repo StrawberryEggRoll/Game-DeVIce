@@ -103,7 +103,7 @@ Get `game-device-<version>.zip` from [Releases](../../releases).
 ## Requirements
 
 - **PengVIn** on Linux. It isn't for LarpCity or VODKA; on VODKA, use Bentley734's original [Digamma](https://github.com/Bentley734/Digamma-PC).
-- PengVIn **unstable 66d550a** or newer, the first one where mods can add phone apps (mod ABI 1.7). PengVIn's stable 0.3.1 (2aba0df) is one day older than that and refuses to load it. Tested on unstable ea32483.
+- PengVIn stable **0.3.2** or newer, or unstable **66d550a** or newer. Tested on stable 0.3.2 (d3d6687) and unstable ea32483.
 - Game version 1.0.2.1
 - Linux x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and everything after)
 - Optional: **VISE** (0.9.1 or newer, from PengVIn's mod browser) for the Game Boy Color row in the pause menu.
