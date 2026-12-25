@@ -586,10 +586,13 @@ fn hook(h: &Host) -> Result<(), String> {
     if !own(JOB, &JOB_BYTES) || !own(UPDATE, &UPDATE_BYTES) {
         return Err("not the game version it was made for".into());
     }
+    // Kerosene keeps a jump of its own there (`jmp [rip]`, then where to), which the host can't move: the hook goes where
+    // that one leads, so both run.
+    let theirs = read::<14>(h, base + JOB).filter(|b| b[..6] == [0xFF, 0x25, 0, 0, 0, 0]);
     let desc = DetourDesc {
         size: DetourDesc::SIZE_V1_6,
         flags: 0,
-        target: base + JOB,
+        target: theirs.map_or(base + JOB, |b| usize::from_le_bytes(b[6..].try_into().unwrap())),
         expected: std::ptr::null(),
         expected_len: 0,
         detour: job as *const () as usize,
