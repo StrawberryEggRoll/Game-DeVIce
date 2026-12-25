@@ -40,6 +40,8 @@ const GLOW: [u32; 2] = [0x5eeb_ed48, 0x0040_1803];
 /// How far the lens stands out of the face, and how much further its middle is to the right.
 const LENS_OUT: f32 = 0.0004;
 pub const LENS_X: f32 = -0.00012;
+/// The live picture is there within a few ticks; after this many the log says that it isn't.
+const DARK_TICKS: u32 = 300;
 
 /// The phone's parts as this build has them: meshlets, triangles, vertex places, and what each becomes.
 const PARTS: [((usize, usize, usize), Part); 8] = [
@@ -96,6 +98,8 @@ pub struct Swap {
     colour: Option<Colour>,
     /// Where the live picture goes: its corners in the picture's own space, while it is still to be found.
     lens: Option<[[f32; 3]; 2]>,
+    /// For how many ticks it hasn't been found.
+    dark: u32,
     /// Which of the patches is the live picture's glow.
     glow: Option<usize>,
     /// The body's levels, where the middle of its front is in the phone's space, and the buttons it has now.
@@ -150,13 +154,10 @@ fn picture_of(h: &Host, phone: usize) -> Option<(usize, usize)> {
     const STRIDE: usize = 0x130;
     let next = |a: usize| rd(h, a).filter(|v| ptr_ok(*v));
     let (storage, used) = pool(h, ATTACHED_POOL, STRIDE)?;
-    let mut all = vec![0u8; STRIDE * used.len()];
-    if !h.memory().read(storage, &mut all) {
-        return None;
-    }
-    let of = |i: usize, o: usize| usize::from_le_bytes(all[i * STRIDE + o..][..8].try_into().unwrap());
-    (0..used.len()).filter(|i| used[*i] && of(*i, 0x100) == phone && ptr_ok(of(*i, 0x28))).find_map(|i| {
-        let geometry = next(next(of(i, 0x28) + 8)? + 0x10)?;
+    // One by one, and only those in use: in Series S mode the rest of this pool's memory isn't there to be read.
+    let parts = used.iter().enumerate().filter(|u| *u.1).map(|(i, _)| storage + i * STRIDE);
+    parts.filter(|e| rd(h, e + 0x100) == Some(phone)).find_map(|e| {
+        let geometry = next(next(next(e + 0x28)? + 8)? + 0x10)?;
         let part = geometry + 0xE0;
         let c = rd(h, part + 8)?;
         ((c & 0xffff, c >> 16 & 0xffff, c >> 40) == (1, 2, 4)).then_some(())?;
@@ -418,12 +419,18 @@ impl Swap {
     /// Makes the live picture on `phone` the lens, once it is there.
     pub fn light(&mut self, h: &Host, phone: usize) {
         let Some(lens) = self.lens else { return };
-        let Some((vertices, geometry)) = picture_of(h, phone) else { return };
-        let Some((4, raw)) = buffer(h, vertices) else { return };
-        let mut ours = raw.clone();
-        if !place_corners(&mut ours, lens) {
+        let found = picture_of(h, phone).and_then(|(vertices, geometry)| {
+            let raw = buffer(h, vertices).filter(|b| b.0 == 4)?.1;
+            let mut ours = raw.clone();
+            place_corners(&mut ours, lens).then_some((vertices, geometry, raw, ours))
+        });
+        let Some((vertices, geometry, raw, ours)) = found else {
+            self.dark += 1;
+            if self.dark == DARK_TICKS {
+                h.log(LogLevel::Warn, "model swap: the phone's live picture isn't found, so the LCD stays black");
+            }
             return;
-        }
+        };
         // SAFETY: the picture's own vertex buffer, whose layout was checked.
         let ok = unsafe { h.memory().write(vertices, &ours) };
         self.patches.push(Patch { at: vertices, orig: raw, ours });
@@ -556,7 +563,7 @@ impl Swap {
         }
         h.log(LogLevel::Info, &format!("model swap: {} pieces, {bad} failed, buttons {pad:?}, phone {lo:.3?}..{hi:.3?}", patches.len()));
         (self.patches, self.levels, self.face, self.pad) = (patches, levels, face, pad);
-        self.lens = Some(lens);
+        (self.lens, self.dark) = (Some(lens), 0);
         self.colour = colour_of(h, geometry);
         if self.colour.is_none() {
             h.log(LogLevel::Warn, "model swap: unknown body material, the shell keeps the phone's colour");

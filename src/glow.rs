@@ -163,10 +163,10 @@ impl Glow {
             self.last = want;
             if calm && want > 0.012 {
                 let light = f32::from_bits(seen as u32).max(0.001);
-                self.now = follow(self.now, want, light);
                 if !std::mem::replace(&mut self.told, true) {
-                    h.log(LogLevel::Info, "glow: the LCD can be seen in the title's picture");
+                    h.log(LogLevel::Info, &format!("glow: the LCD's light should be {want:.3}, the title's picture has {light:.3}"));
                 }
+                self.now = follow(self.now, want, light);
             }
         }
         self.now
