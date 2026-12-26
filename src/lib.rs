@@ -168,6 +168,8 @@ const ZOOM_STEP: usize = 0;
 const OPEN_MENU: usize = 1;
 /// Where the last zoom is kept between sessions, and the consoles' own settings.
 const ZOOM_FILE: &str = "zoom";
+/// The same for the painted handheld over the pause menu.
+const FLAT_ZOOM_FILE: &str = "zoom-pause";
 const CONSOLES_FILE: &str = "consoles";
 /// The link cable and "Set RTC" in the main settings.
 const CABLE_ABOUT: &str = "Trade and battle with another player over the internet: a link cable between your Game Boy and theirs. One of you opens a room here, the other one enters its code.";
@@ -506,6 +508,14 @@ fn emulate(shared: &Shared, mut machine: emu::Machine) {
     shared.app().rest(&mut machine);
 }
 
+#[derive(Default)]
+struct Flat {
+    up: bool,
+    step: bool,
+    wanted: f32,
+    shown: f32,
+}
+
 /// The look at the handheld, on the script thread.
 struct Closer {
     zoom: zoom::Zoom,
@@ -535,6 +545,8 @@ struct GameDevice {
     /// The phone in the hand reshaped into the Game Boy (script thread; restored on put-away).
     swap: Mutex<(phoneswap::Swap, Option<Instant>)>,
     closer: Mutex<Closer>,
+    /// The same for the painted handheld over the pause menu.
+    flat: Mutex<Flat>,
     grip: Mutex<grip::Grip>,
     /// What the other hand holds, while it can't be seen.
     hidden: Mutex<Option<[u64; 2]>>,
@@ -682,6 +694,38 @@ impl GameDevice {
             show(e, false);
             *hidden = Some(e);
         }
+    }
+
+    /// The zoom of the painted handheld over the pause menu, apart from the one in the hands: the zoom button takes the next
+    /// step, the right stick (or Page Up / Down) zooms smoothly, and it comes up the way it was left. `up` = it is there (not
+    /// on its way out), `dt` = seconds since the last picture.
+    fn flat_zoom(&self, up: bool, dt: f32) -> f32 {
+        let s = &self.shared;
+        let mut g = self.flat.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *g;
+        if up != std::mem::replace(&mut g.up, up) {
+            let file = s.app().data.join(FLAT_ZOOM_FILE);
+            if !up {
+                let _ = std::fs::write(file, format!("{:.2}", g.wanted));
+            } else {
+                let kept = std::fs::read_to_string(file).ok().and_then(|t| t.trim().parse::<f32>().ok());
+                g.wanted = kept.filter(|z| z.is_finite()).unwrap_or(zoom::WHOLE).clamp(zoom::MIN, zoom::MAX);
+                g.shown = g.wanted;
+            }
+        }
+        if up {
+            let raw = s.host.input().window_focused().then(|| keys::read(&s.host));
+            let step = raw.as_ref().is_some_and(|r| s.chord(ZOOM_STEP, &r.pad));
+            if step && !g.step {
+                g.wanted = zoom::next_of(&zoom::FLAT_STEPS, g.wanted);
+            } else {
+                g.wanted *= (raw.as_ref().map_or(0.0, keys::Raw::zoom) * dt * 1.3).exp();
+            }
+            g.step = step;
+            g.wanted = g.wanted.clamp(zoom::MIN, zoom::MAX);
+        }
+        g.shown += (g.wanted - g.shown) * (1.0 - (-dt / 0.09).exp());
+        g.shown.clamp(zoom::MIN, zoom::MAX)
     }
 
     /// The right stick (or Page Up / Down) moves the view closer or farther and the zoom button takes the
@@ -858,6 +902,7 @@ impl NativeMod for GameDevice {
             lift: Mutex::new((0.0, Instant::now())),
             swap: Mutex::new((phoneswap::Swap::default(), None)),
             closer: Mutex::new(Closer { zoom: zoom::Zoom::default(), glow: glow::Glow::default(), last: Instant::now(), out: false, held: (false, Instant::now()), step: false }),
+            flat: Mutex::default(),
             grip: Mutex::new(grip::Grip::default()),
             hidden: Mutex::default(),
             health: Mutex::new((Instant::now(), [0; 2])),
@@ -1002,6 +1047,7 @@ impl NativeMod for GameDevice {
         let dt = lift.1.elapsed().as_secs_f32().min(0.1);
         lift.1 = Instant::now();
         lift.0 = (lift.0 + if up { dt / 0.35 } else { -dt / 0.25 }).clamp(0.0, 1.0);
+        let zoom = self.flat_zoom(up && self.shared.paused(), dt);
         if lift.0 <= 0.0 || !self.shared.paused() {
             return;
         }
@@ -1012,7 +1058,7 @@ impl NativeMod for GameDevice {
             return;
         }
         let app = self.shared.app();
-        handheld.draw(surface, &app, self.shared.filter.load(Ordering::Relaxed), lift.0, self.shared.keys.load(Ordering::Relaxed));
+        handheld.draw(surface, &app, self.shared.filter.load(Ordering::Relaxed), lift.0, zoom, self.shared.keys.load(Ordering::Relaxed));
     }
 
     fn shutdown(&self) {

@@ -392,7 +392,7 @@ impl Handheld {
     }
 
     /// Draws it, `up` = 0 still below the screen to 1 in its place.
-    pub fn draw(&mut self, o: &Overlay, app: &App, filter: u32, up: f32, keys: u16) {
+    pub fn draw(&mut self, o: &Overlay, app: &App, filter: u32, up: f32, zoom: f32, keys: u16) {
         let Some(picture) = &self.picture else { return };
         let view = picture.look.view;
         let keys = steady(keys);
@@ -405,15 +405,19 @@ impl Handheld {
             }
         }
         self.keys = keys;
-        let below = (1.0 - up).powi(3) * o.height * 1.02;
-        let at = [((o.width - view.w as f32) / 2.0).round(), ((o.height - view.h as f32) / 2.0 + below).round()];
-        o.canvas_draw(self.canvas, at[0], at[1], view.w as f32, view.h as f32, [1.0; 4]);
+        // As large as at `zoom`, and closer than the whole handheld with the LCD kept in view.
+        let size = zoom / crate::zoom::WHOLE;
+        let [w, h] = [view.w as f32 * size, view.h as f32 * size];
+        let below = (1.0 - up).powi(3) * o.height * 1.02 * size.max(1.0);
+        let rise = crate::zoom::view(zoom).1 * view.scale * size;
+        let at = [((o.width - w) / 2.0).round(), ((o.height - h) / 2.0 + rise + below).round()];
+        o.canvas_draw(self.canvas, at[0], at[1], w, h, [1.0; 4]);
 
         // The LCD, as large as it is on the screen, so that its dots stay even.
         let [x, y, w, h] = glass::LCD;
         let place = |u: f32, v: f32| {
             let [px, py, _] = view.spot([LENS_X - LENS_W / 2.0 + x + w * u, 0.0, body::L / 2.0 - LENS_TOP - y - h * v]);
-            [at[0] + px, at[1] + py]
+            [at[0] + px * size, at[1] + py * size]
         };
         let size = ((place(1.0, 0.5)[0] - place(0.0, 0.5)[0]).round() as usize, (place(0.5, 1.0)[1] - place(0.5, 0.0)[1]).round() as usize);
         let new = self.small_as != (size.0, size.1, filter);

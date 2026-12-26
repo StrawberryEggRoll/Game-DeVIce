@@ -32,6 +32,10 @@ pub const MAX: f32 = 7.0;
 /// What the zoom button steps through, and what the steps are called.
 pub const STEPS: [f32; 5] = [1.0, 1.5, 2.1, 3.2, 6.6];
 pub const NAMES: [&str; 5] = ["Natural", "Closer", "Whole Game Boy", "Screen and buttons", "Screen only"];
+/// The step that shows all of the handheld as large as it fits. Over the pause menu the painted one is that large at this zoom.
+pub const WHOLE: f32 = STEPS[2];
+/// What the zoom button steps through over the pause menu.
+pub const FLAT_STEPS: [f32; 7] = [1.0, 1.5, WHOLE, 2.6, 3.2, 4.6, 6.6];
 /// The view angle at a zoom of 1 (degrees, the game's own when it looks at a phone).
 const VIEW: f32 = 51.0;
 /// The Game Boy's front in the phone model's space (metres), and how far in front of it the camera is.
@@ -106,7 +110,12 @@ pub fn at_head(h: &Host, ped: [u64; 2]) -> bool {
 
 /// The next step after `zoom`.
 pub fn next(zoom: f32) -> f32 {
-    STEPS.into_iter().find(|z| *z > zoom * 1.03).unwrap_or(STEPS[0])
+    next_of(&STEPS, zoom)
+}
+
+/// The same among other steps.
+pub fn next_of(steps: &[f32], zoom: f32) -> f32 {
+    steps.iter().copied().find(|z| *z > zoom * 1.03).unwrap_or(steps[0])
 }
 
 /// The light over the character's shoulder that shows hands and buttons: its place seen from the handheld
