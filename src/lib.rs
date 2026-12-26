@@ -33,6 +33,7 @@ mod atms;
 mod bench;
 #[cfg(test)]
 mod speaker;
+mod steady;
 mod bill;
 mod body;
 mod brought;
@@ -1015,6 +1016,7 @@ impl NativeMod for GameDevice {
     }
 
     fn shutdown(&self) {
+        steady::stop(&self.shared.host);
         grip::stop(&self.shared.host);
         self.swap.lock().unwrap_or_else(|e| e.into_inner()).0.restore(&self.shared.host);
         vise::detach();

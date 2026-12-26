@@ -39,6 +39,8 @@ const LEAN: f32 = 0.6;
 const OFFSET_IN_WORLD: u64 = 0x4F1E_D7B7_E766_0CD7;
 /// The eyes seen from the head bone (metres, ahead and up).
 const EYES: [f32; 2] = [0.025, 0.025];
+/// How near the head may come to the Game Boy while the camera hangs on it: from 0.24 on it would be in the picture (metres).
+const NEAREST: f32 = 0.27;
 /// Where the phone's model has its origin in the Game Boy's space (metres).
 const ORIGIN: V = [0.0, 0.0137, -0.0075];
 /// Seconds to take hold and to let go, and how quickly the fingers, a change of hold and the whole pose follow.
@@ -81,7 +83,7 @@ include!("holds.rs");
 pub type V = [f32; 3];
 type Q = [f32; 4];
 /// Three columns.
-type M = [V; 3];
+pub type M = [V; 3];
 
 pub fn dot(a: V, b: V) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -89,10 +91,10 @@ pub fn dot(a: V, b: V) -> f32 {
 pub fn cross(a: V, b: V) -> V {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
-fn add(a: V, b: V) -> V {
+pub fn add(a: V, b: V) -> V {
     std::array::from_fn(|i| a[i] + b[i])
 }
-fn sub(a: V, b: V) -> V {
+pub fn sub(a: V, b: V) -> V {
     std::array::from_fn(|i| a[i] - b[i])
 }
 fn times(a: V, k: f32) -> V {
@@ -101,7 +103,7 @@ fn times(a: V, k: f32) -> V {
 pub fn unit(a: V) -> V {
     times(a, 1.0 / dot(a, a).sqrt().max(1e-9))
 }
-fn turn(m: &M, v: V) -> V {
+pub fn turn(m: &M, v: V) -> V {
     std::array::from_fn(|r| m[0][r] * v[0] + m[1][r] * v[1] + m[2][r] * v[2])
 }
 fn mul(a: &M, b: &M) -> M {
@@ -231,15 +233,41 @@ struct Arm {
 
 /// The character's skeleton as far as it is needed.
 struct Rig {
+    ped: usize,
     skel: usize,
     count: u32,
     slots: i32,
     /// The character is this much larger than its skeleton.
     size: f32,
     head: usize,
+    /// The slots of the lowest bone of the neck and of the one it hangs on.
+    neck: Option<[usize; 2]>,
     arms: [Arm; 2],
     /// The bone the handheld hangs on, in the right hand and in the left one.
     held: [Bone; 2],
+}
+
+/// The handheld as it is shown (its turn, and the middle of its front) and as it will be in the next frame.
+#[derive(Default)]
+struct Toy {
+    now: Option<(M, V)>,
+    next: Option<(M, V)>,
+    frame: u32,
+}
+
+impl Toy {
+    /// Where to show it when it belongs at `aim` by the pose the title has just made. The title sets its camera before it
+    /// poses the characters, so that has to know this a frame ahead: `aim` is shown in the next frame. `frame` = how often
+    /// the camera was set, as there may be more than one pose for a picture; `None` = the camera doesn't ask.
+    fn show(&mut self, aim: (M, V), frame: Option<u32>) -> (M, V) {
+        let now = match (self.now, self.next, frame) {
+            (Some(now), _, Some(f)) if f == self.frame => now,
+            (_, Some(next), Some(_)) => next,
+            _ => aim,
+        };
+        *self = Self { now: Some(now), next: Some(aim), frame: frame.unwrap_or(0) };
+        now
+    }
 }
 
 /// What goes on from frame to frame.
@@ -249,6 +277,7 @@ struct Live {
     part: f32,
     /// The eyes and the way the shoulders face, following smoothly.
     eye: Option<(V, [f32; 2])>,
+    toy: Toy,
     /// How much each way to hold it counts.
     holds: [f32; HOLD_COUNT],
     /// Per side: how much each thumb pose counts in each hold, and how far the index finger is down.
@@ -262,7 +291,15 @@ impl Default for Live {
     fn default() -> Self {
         let mut rest = [0.0; POSES];
         rest[0] = 1.0;
-        Self { last: Instant::now(), part: 0.0, eye: None, holds: [1.0, 0.0, 0.0], thumbs: [[rest; HOLD_COUNT]; 2], index: [0.0; 2], shown: [0.0; 12] }
+        Self { last: Instant::now(), part: 0.0, eye: None, toy: Toy::default(), holds: [1.0, 0.0, 0.0], thumbs: [[rest; HOLD_COUNT]; 2], index: [0.0; 2], shown: [0.0; 12] }
+    }
+}
+
+impl Live {
+    /// Forgets where the handheld was.
+    fn lose(&mut self) {
+        (self.eye, self.toy) = (None, Toy::default());
+        *lock(&SITS) = None;
     }
 }
 
@@ -278,6 +315,9 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 static LEFT: AtomicBool = AtomicBool::new(false);
 /// The pose comes and goes at once, not gently.
 static AT_ONCE: AtomicBool = AtomicBool::new(false);
+/// The character whose hands these are, and how the handheld's model sits on it (its turn, and its place in metres): now
+/// and in the next frame; `None` = not in both hands (yet).
+static SITS: Mutex<Option<(usize, [(M, V); 2])>> = Mutex::new(None);
 /// The world's way up as the character's own space sees it (f32 bits).
 static UP: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(1f32.to_bits())];
 /// When the script thread last ticked (milliseconds since `now_ms` was first asked).
@@ -411,6 +451,20 @@ impl Pose {
         }
         unsafe { at.write_unaligned(d) }
     }
+
+    /// Moves a bone by `by` in the character's space; it hangs on the bone in `parent`.
+    ///
+    /// # Safety
+    /// As `put`.
+    unsafe fn shift(&self, [slot, parent]: [usize; 2], by: V) {
+        let (turned, _) = unsafe { self.world(parent) };
+        let at = (self.at + slot * 48) as *mut [f32; 12];
+        let mut d = unsafe { at.read_unaligned() };
+        for (x, axis) in d[4..7].iter_mut().zip(turned) {
+            *x += dot(axis, by);
+        }
+        unsafe { at.write_unaligned(d) }
+    }
 }
 
 /// Lays both arms over the frame the title has just posed.
@@ -421,7 +475,7 @@ unsafe fn lay(h: &Host, rig: &Rig, live: &mut Live) {
     let seconds = live.last.elapsed().as_secs_f32();
     live.last = Instant::now();
     if seconds > 0.5 {
-        live.eye = None;
+        live.lose();
     }
     let seconds = seconds.min(0.1);
     let wanted = WANTED.load(Ordering::Relaxed) && now_ms().saturating_sub(TICKED.load(Ordering::Relaxed)) < BEAT;
@@ -435,7 +489,7 @@ unsafe fn lay(h: &Host, rig: &Rig, live: &mut Live) {
     live.part = (live.part + if wanted { step } else { -step }).clamp(0.0, 1.0);
     PART.store(live.part.to_bits(), Ordering::Relaxed);
     if live.part <= 0.0 {
-        live.eye = None;
+        live.lose();
         return;
     }
     let part = live.part * live.part * (3.0 - 2.0 * live.part);
@@ -455,7 +509,7 @@ unsafe fn lay(h: &Host, rig: &Rig, live: &mut Live) {
     // Shoulders an arm's length apart and all of it near the character's middle, or this isn't a pose.
     let near = |p: &V| p.iter().all(|x| x.abs() < 3.0);
     if !(0.1..0.8).contains(&l) || !near(&head) || !shoulders.iter().all(near) {
-        live.eye = None;
+        live.lose();
         return;
     }
     let ahead = [-across[1] / l, across[0] / l];
@@ -472,7 +526,23 @@ unsafe fn lay(h: &Host, rig: &Rig, live: &mut Live) {
     let k = 1.0 / rig.size;
     let toy = held_level(ahead, UP.each_ref().map(|x| f32::from_bits(x.load(Ordering::Relaxed))));
     let eyes = add(eye, times([ahead[0] * EYES[0], ahead[1] * EYES[0], EYES[1]], k));
-    let mut at = (toy, add(eyes, times(toy[1], FAR * k)));
+    let aim = (toy, add(eyes, times(toy[1], FAR * k)));
+    // The hand that carries the handheld goes first; if its arm is too short, the handheld is as far off as the hand.
+    let carries = usize::from(LEFT.load(Ordering::Relaxed));
+    let grasps = rig.arms.each_ref().map(|a| a.grasp(&live.holds));
+    let r = rig.arms[carries].lead(&bases[carries], &aim, &grasps[carries]);
+    let aim = (toy, add(aim.1, sub(r.wrist, r.goal)));
+    let at = live.toy.show(aim, crate::steady::frame());
+    let sits = |(turned, at): &(M, V)| (*turned, add(times(*at, rig.size), turn(turned, ORIGIN)));
+    *lock(&SITS) = (part >= 1.0).then(|| (rig.ped, [sits(&at), sits(&aim)]));
+    // Thrown forward in a hard landing, the head would come before the camera on the Game Boy: it is kept behind it.
+    let over = NEAREST * k - dot(sub(at.1, head), at.0[1]);
+    if over > 0.0
+        && crate::steady::looks()
+        && let Some(neck) = rig.neck
+    {
+        unsafe { pose.shift(neck, times(at.0[1], -over)) }
+    }
 
     // Which keys the fingers show.
     let now = DOWN_NOW.load(Ordering::Relaxed) | PRESSED.swap(0, Ordering::Relaxed);
@@ -482,11 +552,9 @@ unsafe fn lay(h: &Host, rig: &Rig, live: &mut Live) {
         keys |= u16::from(*s > 0.0) << i;
     }
     let quick = 1.0 - (-seconds / PRESS).exp();
-    // The hand that carries the handheld goes first, the other one to where it really is.
-    let carries = usize::from(LEFT.load(Ordering::Relaxed));
     for side in [carries, 1 - carries] {
         let arm = &rig.arms[side];
-        let r = arm.lead(&bases[side], &at, &arm.grasp(&live.holds));
+        let r = arm.lead(&bases[side], &at, &grasps[side]);
         let to = |parent: &M, m: &M| quat(&from(parent, m));
         let wrist = to(&r.fore, &r.hand);
         unsafe {
@@ -535,11 +603,10 @@ unsafe fn lay(h: &Host, rig: &Rig, live: &mut Live) {
             // The handheld seen from this hand.
             let turned = from(&r.hand, &at.0);
             let place = |p: V| {
-                let d = sub(add(at.1, turn(&at.0, p)), r.goal);
+                let d = sub(add(at.1, turn(&at.0, p)), r.wrist);
                 r.hand.map(|axis| dot(axis, d))
             };
             unsafe { pose.put(rig.held[side].slot, quat(&turned), Some(place(times(ORIGIN, k))), part) }
-            at = (at.0, add(at.1, sub(r.wrist, r.goal)));
         }
     }
     // SAFETY: the title's own routine on its own skeleton, as the job itself calls it.
@@ -571,49 +638,39 @@ unsafe extern "win64" fn job(a: usize, b: usize, c: usize, d: usize) -> usize {
     r
 }
 
-fn hook(h: &Host) -> Result<(), String> {
-    if HOOK.load(Ordering::Acquire) != 0 {
-        return Ok(());
-    }
-    let _ = HOST.set(*h);
-    let base = h.title_base();
-    let own = |at: usize, want: &[u8]| {
-        let mut b = vec![0u8; want.len()];
-        let t = &h.raw().detours_more;
-        // SAFETY: the host fills `b` with the title's own bytes.
-        unsafe { (t.original_bytes)(t.ctx, base + at, b.as_mut_ptr(), b.len()) && b == want }
-    };
-    if !own(JOB, &JOB_BYTES) || !own(UPDATE, &UPDATE_BYTES) {
-        return Err("not the game version it was made for".into());
-    }
-    // Kerosene keeps a jump of its own there (`jmp [rip]`, then where to), which the host can't move: the hook goes where
-    // that one leads, so both run.
-    let theirs = read::<14>(h, base + JOB).filter(|b| b[..6] == [0xFF, 0x25, 0, 0, 0, 0]);
+/// The title's own code at `at` begins like that, whatever hook another mod has there.
+pub fn known(h: &Host, at: usize, want: &[u8]) -> bool {
+    let mut b = vec![0u8; want.len()];
+    let t = &h.raw().detours_more;
+    // SAFETY: the host fills `b` with the title's own bytes.
+    unsafe { (t.original_bytes)(t.ctx, h.title_base() + at, b.as_mut_ptr(), b.len()) && b == want }
+}
+
+/// Puts `to` (same signature) in front of the title's routine at `at`; `original` leads on to that one. Gives the hook.
+pub fn detour(h: &Host, at: usize, to: usize, original: &'static AtomicUsize) -> Result<u64, String> {
+    let at = h.title_base() + at;
+    // Kerosene keeps a jump of its own in places (`jmp [rip]`, then where to), which the host can't move: the hook goes
+    // where that one leads, so both run.
+    let theirs = read::<14>(h, at).filter(|b| b[..6] == [0xFF, 0x25, 0, 0, 0, 0]);
     let desc = DetourDesc {
         size: DetourDesc::SIZE_V1_6,
         flags: 0,
-        target: theirs.map_or(base + JOB, |b| usize::from_le_bytes(b[6..].try_into().unwrap())),
+        target: theirs.map_or(at, |b| usize::from_le_bytes(b[6..].try_into().unwrap())),
         expected: std::ptr::null(),
         expected_len: 0,
-        detour: job as *const () as usize,
-        out_original: ORIGINAL.as_ptr(),
+        detour: to,
+        out_original: original.as_ptr(),
     };
     let mut handle = 0u64;
     let t = &h.raw().detours;
-    // SAFETY: `job` has the job's signature; `ORIGINAL` is set before the detour goes live.
+    // SAFETY: the caller's routine has the right signature; `original` is set before the detour goes live.
     let code = unsafe { (t.install)(t.ctx, &raw const desc, &raw mut handle) };
-    if code != HOOK_OK {
-        return Err(format!("the hook was refused ({code})"));
-    }
-    HOOK.store(handle, Ordering::Release);
-    Ok(())
+    if code == HOOK_OK { Ok(handle) } else { Err(format!("the hook was refused ({code})")) }
 }
 
-/// Lets go at once and takes the hook out.
-pub fn stop(h: &Host) {
-    WANTED.store(false, Ordering::Relaxed);
-    SKEL.store(0, Ordering::Release);
-    let handle = HOOK.swap(0, Ordering::AcqRel);
+/// Takes a hook out, if there is one.
+pub fn undo(h: &Host, hook: &AtomicU64) {
+    let handle = hook.swap(0, Ordering::AcqRel);
     if handle != 0 {
         let t = &h.raw().detours;
         // SAFETY: our own handle.
@@ -621,7 +678,31 @@ pub fn stop(h: &Host) {
     }
 }
 
-fn read<const N: usize>(h: &Host, at: usize) -> Option<[u8; N]> {
+fn hook(h: &Host) -> Result<(), String> {
+    if HOOK.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+    let _ = HOST.set(*h);
+    if !known(h, JOB, &JOB_BYTES) || !known(h, UPDATE, &UPDATE_BYTES) {
+        return Err("not the game version it was made for".into());
+    }
+    HOOK.store(detour(h, JOB, job as *const () as usize, &ORIGINAL)?, Ordering::Release);
+    Ok(())
+}
+
+/// Lets go at once and takes the hook out.
+pub fn stop(h: &Host) {
+    WANTED.store(false, Ordering::Relaxed);
+    SKEL.store(0, Ordering::Release);
+    undo(h, &HOOK);
+}
+
+/// The character, and how the handheld sits on it: now and in the next frame.
+pub fn sits() -> Option<(usize, [(M, V); 2])> {
+    *lock(&SITS)
+}
+
+pub fn read<const N: usize>(h: &Host, at: usize) -> Option<[u8; N]> {
     let mut b = [0u8; N];
     (at != 0 && h.memory().read(at, &mut b)).then_some(b)
 }
@@ -662,13 +743,12 @@ impl Rig {
         if !(0.7..1.3).contains(&size) {
             return None;
         }
+        let above = |i: usize| Some(usize::from(u16::from_le_bytes([parents[2 * i], parents[2 * i + 1]]))).filter(|i| *i < bones);
         let palm = bone("skel_r_finger11")?.place[0];
         let numbers = HOLDS.iter().min_by(|a, b| (a.0 - palm).abs().total_cmp(&(b.0 - palm).abs())).map_or(&HOLDS[0].1, |h| &h.1);
         let arm = |left: bool| {
             let name = |what: &str| format!("{}_{what}", if left { "l" } else { "r" });
             let part = |what: &str| bone(&format!("skel_{}", name(what)));
-            let clavicle = index(&format!("skel_{}", name("clavicle")))?;
-            let up = usize::from(u16::from_le_bytes([parents[2 * clavicle], parents[2 * clavicle + 1]]));
             let own = |q: Q| if left { other_bone(q) } else { q };
             let bend = |a: f32| about([0.0, 0.0, -a]);
             let mut fingers = Vec::new();
@@ -696,7 +776,7 @@ impl Rig {
             let holds = numbers.iter().zip(RIGHT_KEYS).map(hold).collect();
             Some(Arm {
                 left,
-                base: slot(up)?,
+                base: slot(above(index(&format!("skel_{}", name("clavicle")))?)?)?,
                 clavicle: part("clavicle")?,
                 upper: part("upperarm")?,
                 fore: part("forearm")?,
@@ -708,7 +788,10 @@ impl Rig {
             })
         };
         let arms = [arm(false)?, arm(true)?];
-        Some(Self { skel, count, slots, size, head: bone("skel_head")?.slot, arms, held: [bone("ph_r_hand")?, bone("ph_l_hand")?] })
+        // The neck starts where the arms do.
+        let down: Vec<_> = std::iter::successors(index("skel_head"), |i| above(*i)).take(8).map_while(slot).collect();
+        let neck = down.windows(2).find(|w| w[1] == arms[0].base).map(|w| [w[0], w[1]]);
+        Some(Self { ped, skel, count, slots, size, head: bone("skel_head")?.slot, neck, arms, held: [bone("ph_r_hand")?, bone("ph_l_hand")?] })
     }
 }
 
@@ -796,6 +879,7 @@ impl Grip {
         SKEL.store(0, Ordering::Release);
         self.of = (0, 0);
         *lock(&LIVE) = None;
+        *lock(&SITS) = None;
         PART.store(0, Ordering::Relaxed);
     }
 }
@@ -848,6 +932,21 @@ mod tests {
             let bend = from(&r.upper, &r.fore);
             assert!(bend[0][1] > 0.1 && bend[0][2].abs() < 1e-4, "{left}: {bend:?}");
         }
+    }
+
+    #[test]
+    fn a_shifted_bone_goes_where_it_is_told() {
+        // Two bones' own places, a spare one, and the same two in the character's space: the second hangs on the first.
+        let neck = whole([0.2, -0.5, 0.1, 0.7]);
+        let mut list = [[0.0f32; 12]; 5];
+        list[1] = [0.0, 0.0, 0.0, 1.0, 0.1, 0.02, -0.03, 7.0, 1.0, 1.0, 1.0, 7.0];
+        list[3][..7].copy_from_slice(&[neck[0], neck[1], neck[2], neck[3], 0.0, 0.05, 0.6]);
+        let place = |l: &[[f32; 12]; 5]| turn(&matrix(neck), [l[1][4], l[1][5], l[1][6]]);
+        let (was, by) = (list, [0.01, -0.14, 0.09]);
+        // SAFETY: the list above, with both slots in it.
+        unsafe { Pose { at: list.as_mut_ptr() as usize, slots: 2 }.shift([1, 0], by) };
+        assert!(near(place(&list), add(place(&was), by), 1e-6), "{:?}", list[1]);
+        assert!((0..5).all(|i| (0..12).all(|j| list[i][j] == was[i][j] || (i == 1 && (4..7).contains(&j)))));
     }
 
     #[test]
@@ -916,5 +1015,22 @@ mod tests {
         let a = Arm { holds: vec![hold(1.0, q(0.2)), hold(5.0, q(1.0)), hold(3.0, q(0.6).map(|x| -x))], ..arm(false) };
         let (at, turned, elbow) = a.grasp(&[0.5, 0.0, 0.5]);
         assert!(near(at, [2.0, 0.0, 0.0], 1e-5) && (elbow - 2.0).abs() < 1e-5 && near(turned[0], [0.4f32.cos(), 0.4f32.sin(), 0.0], 1e-4), "{at:?} {turned:?}");
+    }
+
+    #[test]
+    fn the_handheld_is_shown_where_the_camera_was_told() {
+        let aim = |x: f32| ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [x, 0.0, 0.0]);
+        let (mut toy, mut told) = (Toy::default(), None);
+        for frame in 1..20u32 {
+            // Now and then the title makes two poses for one picture.
+            for pose in 0..1 + frame % 3 / 2 {
+                let shown = toy.show(aim(frame as f32 + 0.1 * pose as f32), Some(frame));
+                assert!(told.is_none_or(|t| t == shown), "{frame}");
+            }
+            told = toy.next;
+            assert_eq!(told.map(|t| t.1[0].floor()), Some(frame as f32));
+        }
+        // Without the camera's hook there is nobody to tell.
+        assert!((0..5).all(|x| toy.show(aim(x as f32), None) == aim(x as f32)));
     }
 }

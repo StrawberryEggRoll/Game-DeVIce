@@ -10,6 +10,7 @@ use pengvin_mod::{Host, LogLevel};
 
 use crate::glass::LCD;
 use crate::phoneswap::LENS_TOP;
+use crate::steady;
 
 const CREATE_CAMERA_WITH_PARAMS: u64 = 0xD81D_29F4_6746_6460;
 const DOES_CAM_EXIST: u64 = 0x89B0_28FB_EAC5_2BA8;
@@ -192,7 +193,8 @@ impl Zoom {
                 .filter(|&id| exists(id));
         }
         let Some(id) = self.id else { return };
-        let ([ex, ez], [ax, az]) = (pack([FRONT[0], FRONT[1] - far, up]), pack([FRONT[0], FRONT[1], up]));
+        let (eye, front) = ([FRONT[0], FRONT[1] - far, up], [FRONT[0], FRONT[1], up]);
+        let ([ex, ez], [ax, az]) = (pack(eye), pack(front));
         call::<1>(h, ATTACH_CAM_TO_ENTITY, &[id, a, b, ex, ez, 1]);
         call::<1>(h, POINT_CAM_AT_ENTITY, &[id, a, b, ax, az, 1]);
         call::<1>(h, SET_CAM_FOV, &[id, f(angle)]);
@@ -205,6 +207,7 @@ impl Zoom {
             call::<1>(h, RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);
             h.log(LogLevel::Info, &format!("zoom: on, {zoom:.1}"));
         }
+        steady::hang(h, self.on.then_some(([a, b], eye, front)));
     }
 
     /// The lamp, which lasts for one frame.
@@ -232,6 +235,7 @@ impl Zoom {
     /// Back to the game's own camera.
     pub fn stop(&mut self, h: &Host) {
         *LAMP_NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        steady::hang(h, None);
         let on = std::mem::take(&mut self.on);
         if on {
             call::<1>(h, RENDER_SCRIPT_CAMS, &[0, 0, 0, 1, 0, 0]);

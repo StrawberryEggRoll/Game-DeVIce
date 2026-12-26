@@ -256,6 +256,6 @@ Build and install it like this mod (see the [README](README.md)), but in a folde
 | `src/art.rs`, `src/skin.rs` | The colours, and how they get onto the phone |
 | `src/phoneswap.rs` | Finds the phone's model, writes over it and puts it back |
 | `src/grip.rs`, `src/holds.rs` | Both hands on it |
-| `src/zoom.rs` | The view |
+| `src/zoom.rs`, `src/steady.rs` | The view, and keeping it still |
 | `src/icon.rs` | The tile's picture |
 | `src/cover.rs` | The short black moment |

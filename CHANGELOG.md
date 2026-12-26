@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.3 (2026-12-26)
+
+- **Fixed: the Game Boy shook when you looked at it up close**, most of all far from the middle of the map, while driving and with frame generation on. It now stands still: on foot, in cars, on motorbikes and in boats.
+- **Fixed: in a hard landing you saw the inside of your character's head** for a moment.
+
 ## 0.6.2 (2026-12-25)
 
 - **Fixed: a black screen on the Game Boy** when PengVIn's console setting is on **Series S**. The phone's own dark screen also stuck out behind the shell there.
