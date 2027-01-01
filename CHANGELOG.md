@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.6.4-test.1 (2027-01-01, test build)
 
 - **Fixed: with a phone case on, the Game Boy stayed a phone.** It now works with a case too: the character takes the phone out without it, and the case is back when you use the phone as a phone. Opened from the phone's own tile, the character puts the phone away first and then takes the Game Boy out.
+- The handheld that is drawn over the pause menu has zoom levels of its own: the zoom button takes the next step, the right stick zooms smoothly.
 
 ## 0.6.3 (2026-12-26)
 
