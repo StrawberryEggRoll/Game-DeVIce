@@ -34,6 +34,7 @@ mod bench;
 #[cfg(test)]
 mod speaker;
 mod steady;
+mod bare;
 mod bill;
 mod body;
 mod brought;
@@ -660,12 +661,24 @@ impl GameDevice {
 
     /// The phone in the character's hand, whether that is the left one, and the phone's model.
     fn phone_in_hand(&self, ped: [u64; 2]) -> Option<([u64; 2], bool, u64)> {
-        let key = self.call::<1>(PHONE_MODEL_FOR_PED, &ped)?[0];
+        let keys = self.phone_models(ped)?;
         let model = |e: &[u64; 2]| self.call::<1>(GET_ENTITY_MODEL, e).map(|r| r[0]);
         IN_HAND.iter().zip([false, true]).find_map(|(hand, left)| {
             let e = self.call::<2>(*hand, &ped).filter(|e| *e != [0, 0])?;
-            (key != 0 && model(&e) == Some(key)).then_some((e, left, key))
+            let key = model(&e).filter(|m| *m != 0 && keys.contains(m))?;
+            Some((e, left, key))
         })
+    }
+
+    /// The model of the character's phone in its case, and without one.
+    fn phone_models(&self, ped: [u64; 2]) -> Option<[u64; 2]> {
+        let [cased, bare] = bare::both(|| self.call::<1>(PHONE_MODEL_FOR_PED, &ped).map(|r| r[0]));
+        Some([cased?, bare?])
+    }
+
+    /// The phone in the character's hand has a case on, so it can't be the Game Boy.
+    fn case_in_hand(&self, ped: [u64; 2]) -> bool {
+        self.phone_models(ped).is_some_and(|[_, bare]| self.phone_in_hand(ped).is_some_and(|(_, _, key)| key != bare))
     }
 
     /// The handheld itself while it is out and looks like one: then both hands hold it and the camera is on
@@ -811,9 +824,11 @@ impl GameDevice {
             let before = self.health.lock().unwrap_or_else(|e| e.into_inner()).1[0];
             ped.is_some_and(|[p0, p1]| self.is(GET_IS_TASK_ACTIVE, &[p0, p1, ON_FOOT]) || self.is(PED_HAS_USE_SCENARIO_TASK, &[p0, p1])) && health() >= before
         };
-        if hand.tick(!dead, in_hand, in_scene, well) && let Some([p0, p1]) = ped {
+        let in_case = || ped.is_some_and(|p| self.case_in_hand(p));
+        if hand.tick(!dead, in_hand, in_case, in_scene, well) && let Some([p0, p1]) = ped {
             self.call::<1>(CLEAR_PED_TASKS, &[p0, p1, 1, 0]);
         }
+        bare::want(&self.shared.host, ped.filter(|_| hand.is_handheld()));
         let held = ped.and_then(|p| self.held(p));
         self.other_hand(ped, held);
         let able = !dead && ped.is_some_and(|[p0, p1]| !self.is(IS_PED_RAGDOLL, &[p0, p1]));
@@ -1062,6 +1077,7 @@ impl NativeMod for GameDevice {
     }
 
     fn shutdown(&self) {
+        bare::stop(&self.shared.host);
         steady::stop(&self.shared.host);
         grip::stop(&self.shared.host);
         self.swap.lock().unwrap_or_else(|e| e.into_inner()).0.restore(&self.shared.host);

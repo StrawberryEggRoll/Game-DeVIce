@@ -27,6 +27,8 @@ const DEAF: Duration = Duration::from_millis(1200);
 /// The home screen is up this soon after the key when the title takes it, and an ended idle scene is over after this long.
 const TAKEN: Duration = Duration::from_millis(400);
 const LEAVING: Duration = Duration::from_millis(900);
+/// A phone that is taken out again right after it was put away is still the same one, with its case. Not after this long.
+const ANOTHER: Duration = Duration::from_millis(1300);
 /// After an idle scene the phone's app is open well before the phone is in the hand, but not longer than this.
 const COMES: Duration = Duration::from_millis(3000);
 /// The title puts the phone away when it moves the character itself: the other main character wants to get past, or comes over.
@@ -71,6 +73,8 @@ pub struct Hand {
     ended: Mutex<Option<Instant>>,
     /// Since when the phone has been in the hand for the hotkey.
     came: Mutex<Option<Instant>>,
+    /// When a phone with a case was last in the hand, though it should be the handheld, and how many of them there were.
+    case: Mutex<Option<(Instant, u32)>>,
     /// Since when the title has had the phone away without the player's doing.
     taken: Mutex<Option<Instant>>,
     /// When the handheld came back from that by itself, in the last minute.
@@ -122,6 +126,7 @@ impl Hand {
             deaf: Mutex::new(None),
             ended: Mutex::new(None),
             came: Mutex::new(None),
+            case: Mutex::new(None),
             taken: Mutex::new(None),
             back: Mutex::new(Vec::new()),
             changed,
@@ -175,10 +180,11 @@ impl Hand {
         self.host.phone().state().flags & PhoneState::HOME != 0
     }
 
-    /// Once per script tick. `able`: the character can take the phone out now. `in_hand`: a phone is in its hand. `scene`:
+    /// Once per script tick. `able`: the character can take the phone out now. `in_hand`: a phone is in its hand. `in_case`: that one
+    /// has a case on (see `bare`) and has to be put away first; the next one comes without. `scene`:
     /// it is in one of the title's idle scenes (arms crossed, looking at the phone, …), as often after loading a game. The
     /// title takes no phone key in one; `true` = end it. `well`: the player has the character, and nothing has hurt it.
-    pub fn tick(&self, able: bool, in_hand: impl Fn() -> bool, scene: impl Fn() -> bool, well: impl Fn() -> bool) -> bool {
+    pub fn tick(&self, able: bool, in_hand: impl Fn() -> bool, in_case: impl Fn() -> bool, scene: impl Fn() -> bool, well: impl Fn() -> bool) -> bool {
         let phone = self.host.phone();
         let flags = phone.state().flags;
         let (home, free) = (flags & PhoneState::HOME != 0, flags & PhoneState::FREE != 0);
@@ -202,13 +208,26 @@ impl Hand {
         if in_hand {
             came.get_or_insert_with(Instant::now);
         }
+        // The phone may get into the hand after its app opened. (One that the hotkey took out has no case.)
+        let cased = (was == Step::Raising || open && was != Step::Out(true)) && in_case();
+        if cased && open {
+            self.close();
+        }
+        let mut case = self.case.lock().unwrap_or_else(|e| e.into_inner());
+        if cased {
+            let n = case.map_or(1, |(at, n)| if at.elapsed() > SOON { n + 1 } else { n });
+            *case = Some((Instant::now(), n));
+        } else if was != Step::Raising {
+            *case = None;
+        }
         let scene = busy && !free && scene();
         let mut deaf = self.deaf.lock().unwrap_or_else(|e| e.into_inner());
         *deaf = deaf.or_else(|| Some(Instant::now())).filter(|_| (home || in_hand) && !free && !open && !scene);
         let step = match was {
+            Step::Away | Step::Out(false) if open && cased => Step::Raising,
             Step::Away if open => Step::Out(false),
             Step::Away if asked && able => Step::Raising,
-            Step::Raising if open => Step::Out(true),
+            Step::Raising if open && !cased => Step::Out(true),
             Step::Raising if since.elapsed() > PATIENCE => {
                 self.host.log(LogLevel::Warn, &format!("handheld: the phone did not come out (home {home}, free {free}, in hand {in_hand})"));
                 self.host.toast("No hands free for the Game Boy right now", 3000);
@@ -230,7 +249,7 @@ impl Hand {
             }
         }
         let since = now.1;
-        if step == Step::Raising && free {
+        if step == Step::Raising && free && !cased {
             phone.open(self.id.load(Ordering::Relaxed));
         }
         let mut ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,9 +269,10 @@ impl Hand {
         // would open the pause menu.)
         let lost = deaf.map(|d| since.max(d + DEAF));
         let key = match step {
+            Step::Raising if cased && free => tap(PUT_AWAY, since),
             Step::Raising if in_hand => lost.and_then(|at| tap(PUT_AWAY, at)),
             Step::Raising if home => lost.and_then(|at| tap(TAKE_OUT, at)),
-            Step::Raising => tap(TAKE_OUT, since),
+            Step::Raising => tap(TAKE_OUT, case.map_or(since, |(at, n)| since.max(at + ANOTHER * n))),
             Step::Lowering if !in_hand => None,
             Step::Lowering if free => tap(PUT_AWAY, came.map_or(since, |c| since.max(c))),
             Step::Lowering => lost.and_then(|at| tap(PUT_AWAY, at)),

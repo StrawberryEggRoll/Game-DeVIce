@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: with a phone case on, the Game Boy stayed a phone.** It now works with a case too: the character takes the phone out without it, and the case is back when you use the phone as a phone. Opened from the phone's own tile, the character puts the phone away first and then takes the Game Boy out.
+
 ## 0.6.3 (2026-12-26)
 
 - **Fixed: the Game Boy shook when you looked at it up close**, most of all far from the middle of the map, while driving and with frame generation on. It now stands still: on foot, in cars, on motorbikes and in boats.
